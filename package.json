@@ -1,0 +1,26 @@
+{
+  "name": "dev-cortex-mcp",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Enterprise Developer Cortex: MCP Server, CLI & Local Studio for Pre-PR Audits, Polyglot Code Generation (.NET Dapper/TS), SQL Optimization & StackTrace Autopsy",
+  "bin": {
+    "dev-cortex": "./dist/cli.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "studio": "node dist/cli.js studio",
+    "test": "npx tsx test-runner.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "commander": "^15.1.0",
+    "glob": "^14.0.6",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.6",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
+  }
+}
