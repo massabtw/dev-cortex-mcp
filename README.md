@@ -1,86 +1,89 @@
 # dev-cortex-mcp
 
-**Enterprise Developer Cortex — MCP Server, Global CLI (`dev-cortex`) & Local Web Studio Workbench**
+**Enterprise Developer Cortex — Servidor MCP, CLI Global (`dev-cortex`) e Web Studio Local**
 
-> **Português / English** — Documentação bilíngue completa / Complete bilingual documentation.
+Suíte de engenharia corporativa para stacks Full-Stack **.NET 8 (C# / Dapper / SQL Server / PostgreSQL) + TypeScript / Next.js / Zod / ERP**, composta por três interfaces integradas sobre os mesmos 5 motores determinísticos:
 
----
-
-## 1. Visão Geral / Overview
-
-### 🇧🇷 Português
-O **`dev-cortex-mcp`** é uma suíte de engenharia corporativa projetada para pipelines full-stack **.NET 8 (Dapper / SQL Server / PostgreSQL) + TypeScript / Zod / ERP**, composta por três interfaces integradas alimentadas pelos mesmos 5 motores determinísticos:
-
-1. **Servidor MCP (Stdio)** (`dist/index.js`): expõe 5 ferramentas (`cortex_*`) para agentes de IA (Antigravity, Cursor, VS Code Copilot, Claude).
-2. **CLI Global (`dev-cortex`)** (`dist/cli.js`): automação via terminal e CI/CD (`init`, `pr`, `forge`, `sql`, `contract`, `autopsy`, `studio`).
+1. **Servidor MCP (Stdio)** (`dist/index.js`): expõe 5 ferramentas (`cortex_*`) para agentes de IA (Antigravity, Cursor, VS Code Copilot e Claude Code).
+2. **CLI Global (`dev-cortex`)** (`dist/cli.js`): automação de terminal e pipelines de CI/CD (`init`, `pr`, `forge`, `sql`, `contract`, `autopsy`, `studio`).
 3. **Web Studio Local** (`http://127.0.0.1:4321` / `http://localhost:4321`): workbench visual dark-mode com presets corporativos em 1 clique, medidores de score (0–100) e botões de cópia rápida.
 
-**Os 5 Motores Corporativos:**
-- **PR Gatekeeper**: audita diffs Git unificados para 8 categorias de defeitos (`N_PLUS_ONE_IN_LOOP`, `RAW_SQL_INTERPOLATION`, `SWALLOWED_EXCEPTIONS`, `HARDCODED_SECRETS`, `SYNC_OVER_ASYNC_OR_UNAWAITED`, `MISSING_CANCELLATION_TOKEN`, `ERP_STRING_OVERFLOW_RISK`, `UNBOUNDED_SELECT_OR_MISSING_DISPOSE`) e gera Markdown executivo de PR.
-- **Polyglot Forge**: converte JSON (objeto/array com aninhamento recursivo) ou SQL `CREATE TABLE` DDL em 5 artefatos sincronizados: C# `.NET 8` Records, Dapper Repository (`IDbConnection` + `DynamicParameters` + `CommandDefinition`), ERP Sanitizer (`RegexOptions.Compiled` + truncamento seguro), TypeScript + Zod v4 e DDL PostgreSQL/SQL Server.
-- **SQL Surgeon**: detecta predicados Non-SARGable (`UPPER()`, `LOWER()`, `YEAR()`, `MONTH()`, `CAST()`, `CONVERT()`, `COALESCE()`, `ISNULL()`, aritmética em coluna), `SELECT *`, `LIKE '%...'` e subqueries `NOT IN`, reescreve consultas para forma SARGable e gera scripts `CREATE INDEX` compostos ordenados por seletividade (`EQUALITY -> JOIN -> RANGE -> SORT`).
-- **Contract Guard**: detecta drift entre contratos C# (records posicionais, classes/propriedades, `[JsonPropertyName]`) ou JSON e interfaces/types TypeScript ou JSON, gerando score de compatibilidade e patches sincronizados.
-- **Error Autopsy**: analisa stack traces .NET, Node.js/TypeScript, SQL Server (ex.: `8152`, `2627`, `2601`, `547`, `515`, `1205`) e PostgreSQL (ex.: `23505`, `22001`), correlaciona frames a arquivos locais no disco, extrai contexto de código, sugere correção defensiva e gera teste unitário (`xUnit` ou `Vitest`).
+---
 
-### 🇺🇸 English
-**`dev-cortex-mcp`** is an enterprise developer engineering suite tailored for **.NET 8 (Dapper / SQL Server / PostgreSQL) + TypeScript / Zod / ERP** stacks, exposing three integrated interfaces over the same 5 deterministic engines:
+## 1. Os 5 Motores Corporativos
 
-1. **MCP Server (Stdio)** (`dist/index.js`): exposes 5 `cortex_*` tools for AI coding agents (Antigravity, Cursor, VS Code Copilot, Claude).
-2. **Global CLI (`dev-cortex`)** (`dist/cli.js`): terminal & CI/CD automation (`init`, `pr`, `forge`, `sql`, `contract`, `autopsy`, `studio`).
-3. **Local Web Studio** (`http://127.0.0.1:4321` / `http://localhost:4321`): self-contained dark-mode workbench with 1-click Enterprise Presets, 0–100 score gauges, and 1-click copy buttons.
+- **PR Gatekeeper (`prGatekeeper`)**: analisa diffs Git unificados (`git diff` ou `diffText`), detecta 8 categorias de risco corporativo (`N_PLUS_ONE_IN_LOOP`, `RAW_SQL_INTERPOLATION`, `SWALLOWED_EXCEPTIONS`, `HARDCODED_SECRETS`, `SYNC_OVER_ASYNC_OR_UNAWAITED`, `MISSING_CANCELLATION_TOKEN`, `ERP_STRING_OVERFLOW_RISK`, `UNBOUNDED_SELECT_OR_MISSING_DISPOSE`), calcula o **PR Readiness Score (0–100)** com status (`READY` / `NEEDS_WORK` / `BLOCKED`) e gera o Markdown executivo do Pull Request (resumo por camadas, riscos, checklist de deploy/banco e plano de rollback).
+- **Polyglot Forge (`polyglotForge`)**: recebe JSON complexo (objeto ou array, com inferência recursiva para objetos aninhados e arrays) ou script `CREATE TABLE` DDL (PostgreSQL / SQL Server) e gera 5 artefatos sincronizados:
+  1. C# `.NET 8` Entity & DTO Records com `[JsonPropertyName]` e nulabilidade correta;
+  2. Repositório Dapper completo (`I<Entity>Repository` + `<Entity>Repository` com `IDbConnection`, `DynamicParameters` e `CommandDefinition`);
+  3. Sanitizador & Validador ERP em C# com `RegexOptions.Compiled`, normalização de acentos e truncamento seguro por tamanho máximo de coluna;
+  4. Interfaces TypeScript + Schemas de validação **Zod**;
+  5. Script SQL `CREATE TABLE` DDL para PostgreSQL e/ou SQL Server.
+- **SQL Surgeon (`sqlSurgeon`)**: analisa queries SQL complexas (`JOIN`, CTEs, subqueries, `GROUP BY`, `ORDER BY`) para PostgreSQL e SQL Server, identifica predicados Non-SARGable (`UPPER()`, `LOWER()`, `YEAR()`, `MONTH()`, `CAST()`, `CONVERT()`, `COALESCE()`, `ISNULL()`, aritmética em coluna), `SELECT *`, `LIKE '%...'`, `NOT IN (SELECT ...)` e ausência de paginação; reescreve condições para forma SARGable e gera scripts `CREATE INDEX` compostos ordenados por seletividade (`EQUALITY -> JOIN -> RANGE -> SORT`).
+- **Contract Guard (`contractGuard`)**: compara contratos do Backend (C# `record` posicional, classes/propriedades, `[JsonPropertyName]` ou JSON) contra contratos do Frontend (interfaces/types TypeScript ou JSON), detecta campos ausentes, divergências de tipo (`decimal` vs `string`) e divergências de nulabilidade, e gera os patches exatos de sincronização.
+- **Error Autopsy (`errorAutopsy`)**: faz parse de stack traces `.NET`, `Node.js/TypeScript`, `SqlException` (ex.: `8152`, `2627`, `2601`, `547`, `515`, `1205`, `208`) e `PostgresException` (ex.: `23505`, `23503`, `23502`, `22001`, `42P01`, `42703`), localiza automaticamente o arquivo no repositório local extraindo as linhas ao redor da falha, aponta expressões suspeitas, explica a causa-raiz, sugere correção defensiva e gera teste unitário (`xUnit` ou `Vitest`).
 
 ---
 
-## 2. Quickstart / Início Rápido
+## 2. Instalação e Início Rápido
 
-> **Pré-requisitos / Prerequisites:** Node.js >= 20, npm.
+> **Pré-requisitos:** Node.js >= 20 e npm.
 
 ```bash
-# 1. Instalar dependências / Install dependencies
-npm install
+# 1. Instalar dependências
+npm install --no-audit --no-fund
 
-# 2. Compilar TypeScript -> dist/ / Build TypeScript -> dist/
+# 2. Compilar TypeScript -> dist/
 npm run build
 
-# 3. Registrar o comando global `dev-cortex` / Register global `dev-cortex` CLI
+# 3. Registrar o comando global `dev-cortex`
 npm link
 
-# 4. Executar a suíte de verificação dos 5 motores / Run the 5-engine verification suite
+# 4. Rodar a suíte de testes automatizados dos 5 motores
 npm test
-# ou / or:
+# ou diretamente:
 npx tsx test-runner.ts
 ```
 
-Após `npm link` / After `npm link`:
+Para confirmar que o comando global foi registrado corretamente:
+
 ```bash
 dev-cortex --help
 ```
 
 ---
 
-## 3. Usando `dev-cortex init` junto com `token-diet` / Using `dev-cortex init` Alongside `token-diet`
+## 3. Como usar junto com o `token-diet`
 
-### 🇧🇷 Português
-O comando `dev-cortex init [targetDir]` foi projetado para conviver **de forma não destrutiva** com o **`token-diet`** (ou outros servidores MCP e regras personalizadas):
+O **`dev-cortex-mcp`** foi projetado para trabalhar em **parceria complementar** com o **`token-diet`** (`token-diet-mcp`):
 
-- **`.vscode/mcp.json`**: lê o JSON existente e faz merge da chave `"dev-cortex"` dentro de `servers` e/ou `mcpServers` (criando `servers` apenas se nenhum dos dois existir), **preservando intacto `"token-diet"`** e demais servidores.
-- **`.antigravityrules` e `.cursorrules`**: insere ou atualiza apenas o bloco delimitado `<!-- DEV-CORTEX-MCP:START -->` ... `<!-- DEV-CORTEX-MCP:END -->`, mantendo integralmente todas as regras existentes do `token-diet` e regras customizadas do projeto.
+| Servidor MCP | Papel no Projeto | Principais Ferramentas |
+| --- | --- | --- |
+| **`token-diet`** | **Economia de contexto e leitura cirúrgica** (reduz tokens de entrada e limpa logs ruidosos) | `diet_project_memory`, `diet_read_skeleton`, `diet_read_symbol`, `diet_compress_file`, `diet_smart_exec`, `diet_token_report` |
+| **`dev-cortex`** | **Auditoria, geração poliglota e diagnóstico avançado** (.NET / Dapper / SQL / TS / Erros) | `cortex_pr_gatekeeper`, `cortex_polyglot_forge`, `cortex_sql_surgeon`, `cortex_contract_guard`, `cortex_error_autopsy` |
 
-### 🇺🇸 English
-`dev-cortex init [targetDir]` merges **non-destructively** alongside **`token-diet`** (and any other MCP servers or custom workspace rules):
+### 3.1. Configuração conjunta em qualquer projeto
 
-- **`.vscode/mcp.json`**: reads existing JSON and merges `"dev-cortex"` into `servers` and/or `mcpServers` (creating `servers` only if neither exists), **preserving `"token-diet"`** and existing entries.
-- **`.antigravityrules` and `.cursorrules`**: appends or updates only the delimited `<!-- DEV-CORTEX-MCP:START -->` ... `<!-- DEV-CORTEX-MCP:END -->` section, keeping all existing `token-diet` and custom project rules intact.
+O comando `dev-cortex init [targetDir]` realiza um **merge não destrutivo** — ele nunca sobrescreve o `token-diet` nem regras personalizadas já existentes no projeto:
 
-#### Fluxo recomendado / Recommended setup order
+1. Em **`.vscode/mcp.json`**: lê o JSON atual e adiciona/atualiza apenas a chave `"dev-cortex"` dentro de `servers` e/ou `mcpServers` (criando `servers` apenas se nenhuma das duas chaves existir), **mantendo `"token-diet"` intacto**.
+2. Em **`.antigravityrules`** e **`.cursorrules`**: insere ou atualiza apenas o bloco delimitado por `<!-- DEV-CORTEX-MCP:START -->` e `<!-- DEV-CORTEX-MCP:END -->`, **preservando integralmente as regras do `token-diet`** acima ou abaixo dele.
+
+#### Ordem recomendada de inicialização no seu projeto alvo:
 
 ```bash
-cd /path/to/your-project
+cd C:\caminho\para\seu-projeto
+
+# 1. Configura regras e MCP do token-diet (.vscode/mcp.json, .antigravityrules, .cursorrules, CLAUDE.md)
 token-diet init
+
+# 2. Faz o merge seguro do dev-cortex ao lado do token-diet sem sobrescrevê-lo
 dev-cortex init
 ```
 
-#### Exemplo de `.vscode/mcp.json` mesclado / Merged `.vscode/mcp.json` example
+*(A ordem também pode ser invertida — se o `dev-cortex init` já tiver criado o arquivo, você pode executá-lo novamente depois caso outro setup sobrescreva `.antigravityrules` ou `.cursorrules`, pois o bloco delimitado é idempotente.)*
+
+#### Exemplo de `.vscode/mcp.json` após rodar os dois comandos:
 
 ```json
 {
@@ -88,24 +91,24 @@ dev-cortex init
     "token-diet": {
       "command": "node",
       "args": [
-        "C:/Users/<user>/.gemini/antigravity/scratch/token-diet-mcp/dist/index.js"
+        "C:\\Users\\seu-usuario\\.gemini\\antigravity\\scratch\\token-diet-mcp\\dist\\index.js"
       ]
     },
     "dev-cortex": {
       "command": "node",
       "args": [
-        "C:/Users/<user>/.gemini/antigravity/scratch/dev-cortex-mcp/dist/index.js"
+        "C:\\Users\\seu-usuario\\.gemini\\antigravity\\scratch\\dev-cortex-mcp\\dist\\index.js"
       ]
     }
   }
 }
 ```
 
-#### Exemplo de `.antigravityrules` / `.cursorrules` mesclado / Merged rules example
+#### Exemplo de `.antigravityrules` / `.cursorrules` mesclado:
 
 ```markdown
-# Token Diet MCP — Workspace Rules
-(regras existentes do token-diet preservadas / existing token-diet rules preserved)
+# Token Diet MCP — Regras Obrigatórias para Antigravity Pro
+... (todas as regras 1 a 6 do token-diet preservadas integralmente) ...
 
 <!-- DEV-CORTEX-MCP:START -->
 ## Dev Cortex MCP — Engineering Guardrails & Automation
@@ -120,137 +123,113 @@ This project has **dev-cortex** configured in `.vscode/mcp.json`. Use these 5 `c
 <!-- DEV-CORTEX-MCP:END -->
 ```
 
+### 3.2. Fluxo prático no dia a dia (IA + Terminal)
+
+Ao trabalhar em uma feature ou correção usando os dois servidores MCP juntos no Antigravity, Cursor ou VS Code:
+
+1. **Mapa inicial barato (`token-diet`)**: o agente começa chamando `diet_project_memory` (`action="read"`) para carregar stack e arquivos-chave em poucos tokens.
+2. **Leitura cirúrgica (`token-diet`)**: em vez de ler arquivos inteiros, o agente usa `diet_read_skeleton` e `diet_read_symbol` (ou `diet_compress_file` em JSONs/dumps SQL grandes) para pegar apenas os DTOs C# e interfaces TS necessários.
+3. **Geração e validação de contrato (`dev-cortex`)**:
+   - Nova entidade/integração ERP? Usa `cortex_polyglot_forge` para gerar C# Record + Dapper + Sanitizer + TS/Zod + DDL sincronizados.
+   - Alterou um DTO no backend ou interface no frontend? Usa `cortex_contract_guard` comparando os trechos extraídos pelo `token-diet` para impedir divergência de tipos/nulabilidade em runtime.
+   - Escreveu ou alterou query SQL? Usa `cortex_sql_surgeon` para eliminar predicados Non-SARGable e gerar índices compostos ideais.
+4. **Build, testes e autópsia de falhas (`token-diet` + `dev-cortex`)**:
+   - Executa build/testes via `diet_smart_exec` (suprimindo logs verdes e mantendo só erros reais).
+   - Se ocorrer exceção ou erro de banco (`SqlException 8152`, `NullReferenceException`, erro Postgres `23505`, etc.), passa o log para `cortex_error_autopsy` localizar o arquivo/linha no projeto, diagnosticar a causa-raiz e sugerir correção + teste `xUnit`/`Vitest`.
+5. **Auditoria pré-PR (`dev-cortex`)**: antes de abrir o PR, executa `cortex_pr_gatekeeper` (ou `dev-cortex pr --staged --strict` no terminal/CI) para checar N+1, SQL injection, secrets, `.Result`, `CancellationToken` e overflow ERP, já gerando a descrição executiva do PR.
+6. **Auditoria de economia (`token-diet`)**: ao final da sessão, `diet_token_report` ou `token-diet stats` mostra o total de tokens economizados.
+
 ---
 
-## 4. Referência da CLI / CLI Reference (`dev-cortex`)
+## 4. Referência da CLI Global (`dev-cortex`)
 
-| Comando / Command | Descrição (PT / EN) | Opções / Options |
+| Comando | Descrição | Opções |
 | --- | --- | --- |
-| `dev-cortex init [targetDir]` | Mescla `dev-cortex` em `.vscode/mcp.json` e blocos delimitados em `.antigravityrules` e `.cursorrules`. / Merges `dev-cortex` into `.vscode/mcp.json` and delimited blocks in `.antigravityrules` & `.cursorrules`. | `[targetDir]` (default: cwd) |
-| `dev-cortex pr [targetDir]` | Audita diff Git (ou arquivo/`-` stdin) e gera PR Markdown executivo. / Audits Git diff (or file/`-` stdin) and generates executive PR Markdown. | `--diff <file>`, `--staged`, `--base <branch>`, `--strict` (exit 1 if `BLOCKED`), `--json` |
-| `dev-cortex forge <inputFile>` | Gera os 5 artefatos (C# Records, Dapper Repo, ERP Sanitizer, TS+Zod, SQL DDL) a partir de JSON ou SQL DDL (`-` para stdin). / Generates all 5 artifacts from JSON or SQL DDL (`-` for stdin). | `--name <EntityName>`, `--max-len <number>`, `--dialect <postgres\|sqlserver\|both>` (default: `both`), `--out-dir <dir>`, `--json` |
-| `dev-cortex sql <queryOrFile>` | Analisa query SQL (caminho de arquivo, string SQL ou `-` stdin), reescreve Non-SARGables e recomenda índices. / Analyzes SQL query (file, raw SQL string, or `-` stdin), rewrites Non-SARGable predicates & recommends indexes. | `--dialect <postgres\|sqlserver\|auto>` (default: `auto`), `--json` |
-| `dev-cortex contract <csharpFile> <tsFile>` | Compara contrato backend (`.cs`/`.json`) vs frontend (`.ts`/`.tsx`/`.json`) e gera patches. / Compares backend contract vs frontend contract and outputs sync patches. | `--json` |
-| `dev-cortex autopsy <stackTraceOrFile>` | Diagnostica stack trace (.NET/Node/SQL), correlaciona com código local, sugere fix defensivo e teste (`xUnit`/`Vitest`). / Diagnoses stack trace, correlates local files, generates defensive fix & unit test. | `--root <projectRoot>`, `--radius <number>`, `--json` |
-| `dev-cortex studio` | Inicia o servidor local do Web Studio. / Starts the local Web Studio server. | `--port <number>` (default: `4321`), `--no-open` |
+| `dev-cortex init [targetDir]` | Mescla `"dev-cortex"` em `.vscode/mcp.json` e blocos delimitados em `.antigravityrules` e `.cursorrules` (preservando `token-diet`). | `[targetDir]` (padrão: diretório atual) |
+| `dev-cortex pr [targetDir]` | Audita diff Git (ou arquivo/`-` via stdin) para riscos corporativos e gera Markdown executivo de PR. | `--diff <file>`, `--staged`, `--base <branch>`, `--strict` (sai com código 1 se `BLOCKED`), `--json` |
+| `dev-cortex forge <inputFile>` | Gera os 5 artefatos (C# Records, Dapper Repo, ERP Sanitizer, TS+Zod, SQL DDL) a partir de arquivo JSON ou SQL DDL (`-` para stdin). | `--name <EntityName>`, `--max-len <number>`, `--dialect <postgres\|sqlserver\|both>` (padrão: `both`), `--out-dir <dir>`, `--json` |
+| `dev-cortex sql <queryOrFile>` | Analisa query SQL (caminho de arquivo, string SQL direta ou `-` stdin), reescreve Non-SARGables e gera índices. | `--dialect <postgres\|sqlserver\|auto>` (padrão: `auto`), `--json` |
+| `dev-cortex contract <csharpFile> <tsFile>` | Compara contrato backend (`.cs`/`.json`) vs frontend (`.ts`/`.tsx`/`.json`) apontando drift e patches. | `--json` |
+| `dev-cortex autopsy <stackTraceOrFile>` | Analisa stack trace (.NET/Node/SQL), correlaciona com código local e sugere correção defensiva + teste (`xUnit`/`Vitest`). | `--root <projectRoot>`, `--radius <number>`, `--json` |
+| `dev-cortex studio` | Inicia o servidor web local do Dev Cortex Studio. | `--port <number>` (padrão: `4321`), `--no-open` |
 
-### Exemplos de uso da CLI / CLI Usage Examples
+### Exemplos rápidos de terminal
 
 ```bash
-# Auditar alterações staged com falha em CI caso BLOCKED / Audit staged changes strictly
+# Auditar alterações em staging falhando no CI se houver risco BLOCKED
 dev-cortex pr --staged --strict
 
-# Auditar diff de um arquivo / Audit a diff file
-dev-cortex pr --diff changes.patch
+# Auditar um arquivo .patch específico
+dev-cortex pr --diff alteracoes.patch
 
-# Gerar código poliglota e gravar os 5 arquivos / Forge polyglot code & write 5 files
-dev-cortex forge ./samples/product.json --name ErpProduct --max-len 60 --dialect both --out-dir ./generated
+# Gerar pacote completo (.NET 8 + Dapper + Sanitizer + TS/Zod + DDL) gravando em pasta
+dev-cortex forge ./samples/produto.json --name ErpProduct --max-len 60 --dialect both --out-dir ./generated
 
-# Otimizar consulta SQL / Optimize a SQL query
+# Otimizar query SQL direto pela linha de comando
 dev-cortex sql "SELECT * FROM orders o WHERE YEAR(o.created_at) = 2026 ORDER BY o.total_amount DESC"
 
-# Verificar drift C# <-> TypeScript / Check C# <-> TS contract drift
+# Comparar DTO C# contra interface TypeScript
 dev-cortex contract ./Backend/OrderDto.cs ./Frontend/order.ts
 
-# Autópsia de stack trace correlacionada ao repositório / Stack trace autopsy against repo root
+# Fazer autópsia de um log de crash correlacionando com a raiz do repositório
 dev-cortex autopsy ./crash.log --root . --radius 7
 
-# Iniciar Web Studio sem abrir navegador automaticamente / Start Web Studio headless
-dev-cortex studio --port 4321 --no-open
+# Subir o Web Studio local na porta 4321
+dev-cortex studio --port 4321
 ```
 
 ---
 
-## 5. Referência das Ferramentas MCP / MCP Tools Reference
+## 5. Referência das Ferramentas MCP
 
-O servidor MCP (`node dist/index.js` via Stdio) registra as 5 ferramentas abaixo (todas `readOnlyHint: true`):
+O servidor MCP (`node dist/index.js` via Stdio) registra 5 ferramentas com validação Zod:
 
 ### 1. `cortex_pr_gatekeeper`
-- **Função / Purpose:** Audita diffs Git unificados contra 8 padrões corporativos de risco (`N_PLUS_ONE_IN_LOOP`, `RAW_SQL_INTERPOLATION`, `SWALLOWED_EXCEPTIONS`, `HARDCODED_SECRETS`, `SYNC_OVER_ASYNC_OR_UNAWAITED`, `MISSING_CANCELLATION_TOKEN`, `ERP_STRING_OVERFLOW_RISK`, `UNBOUNDED_SELECT_OR_MISSING_DISPOSE`).
-- **Parâmetros / Parameters:**
-  - `targetDir?: string` — Diretório do repositório Git (quando `diffText` é omitido).
-  - `diffText?: string` — Texto de diff unificado bruto (tem precedência sobre execução do `git diff`).
-  - `stagedOnly?: boolean` — Auditar apenas `git diff --cached`.
-  - `baseBranch?: string` — Branch base para `git diff <baseBranch>...HEAD`.
-- **Retorno / Output:** Score (0–100), status (`READY` | `NEEDS_WORK` | `BLOCKED`), resumo por camadas, lista priorizada de findings e `prMarkdown` completo (camadas, riscos, checklist e rollback).
+- **Objetivo:** Auditar diffs Git unificados contra 8 padrões corporativos (`N_PLUS_ONE_IN_LOOP`, `RAW_SQL_INTERPOLATION`, `SWALLOWED_EXCEPTIONS`, `HARDCODED_SECRETS`, `SYNC_OVER_ASYNC_OR_UNAWAITED`, `MISSING_CANCELLATION_TOKEN`, `ERP_STRING_OVERFLOW_RISK`, `UNBOUNDED_SELECT_OR_MISSING_DISPOSE`).
+- **Parâmetros:** `targetDir?`, `diffText?`, `stagedOnly?`, `baseBranch?`.
+- **Retorno:** `score` (0–100), `status` (`READY` | `NEEDS_WORK` | `BLOCKED`), resumo por camadas, lista detalhada de `findings` e `prMarkdown` executivo.
 
 ### 2. `cortex_polyglot_forge`
-- **Função / Purpose:** Converte JSON (objeto único ou array de objetos) ou SQL `CREATE TABLE` DDL (PostgreSQL / SQL Server) nos 5 artefatos sincronizados.
-- **Parâmetros / Parameters:**
-  - `inputSource: string` *(obrigatório / required)* — Payload JSON ou DDL SQL.
-  - `entityName?: string` — Nome PascalCase da entidade (inferido do SQL ou `"GeneratedEntity"`).
-  - `maxStringLengthDefault?: number` (`1..65535`, default `60`) — Limite padrão de strings e truncamento ERP.
-  - `namespace?: string` — Namespace .NET para C# Records, Repository e Sanitizer.
-  - `dialect?: "postgres" | "sqlserver" | "both"` (default `"both"`).
-- **Retorno / Output:** `csharpRecords`, `dapperRepository`, `erpSanitizer`, `typescriptZod` e `sqlDdl`.
+- **Objetivo:** Converter JSON (objeto ou array) ou SQL `CREATE TABLE` DDL nos 5 artefatos sincronizados.
+- **Parâmetros:** `inputSource` *(obrigatório)*, `entityName?`, `maxStringLengthDefault?` (`1..65535`, padrão `60`), `namespace?`, `dialect?` (`"postgres" | "sqlserver" | "both"`).
+- **Retorno:** `csharpRecords`, `dapperRepository`, `erpSanitizer`, `typescriptZod` e `sqlDdl`.
 
 ### 3. `cortex_sql_surgeon`
-- **Função / Purpose:** Detecta armadilhas Non-SARGable, `SELECT *`, `LIKE '%...'`, `NOT IN (SELECT ...)`, `OR` entre colunas diferentes e falta de paginação; reescreve a query e gera DDL de índices.
-- **Parâmetros / Parameters:**
-  - `query: string` *(obrigatório / required)* — Consulta SQL (ou múltiplas declarações separadas por `;`).
-  - `dialect?: "postgres" | "sqlserver" | "auto"` (default `"auto"`).
-- **Retorno / Output:** `detectedDialect`, `healthScore` (0–100), `tablesDetected`, `issues`, `rewrittenQuery` SARGable, `recommendedIndexes` e `indexScript` (`CREATE INDEX` ordenados `EQUALITY -> JOIN -> RANGE -> SORT`).
+- **Objetivo:** Diagnosticar gargalos SQL (`SELECT *`, predicados Non-SARGable, `LIKE '%...'`, `NOT IN (SELECT ...)`, `OR` entre colunas distintas, ausência de `LIMIT`/`TOP`), reescrever em formato SARGable e gerar índices compostos.
+- **Parâmetros:** `query` *(obrigatório)*, `dialect?` (`"postgres" | "sqlserver" | "auto"`).
+- **Retorno:** `detectedDialect`, `healthScore` (0–100), `tablesDetected`, `issues`, `rewrittenQuery`, `recommendedIndexes` e `indexScript`.
 
 ### 4. `cortex_contract_guard`
-- **Função / Purpose:** Compara contratos Backend C# (records posicionais, classes/propriedades, `[JsonPropertyName]`) ou JSON contra Frontend TypeScript (`interface`/`type`) ou JSON/JSON Schema.
-- **Parâmetros / Parameters:**
-  - `backendSource: string` *(obrigatório / required)* — Definição C# ou JSON.
-  - `frontendSource: string` *(obrigatório / required)* — Definição TypeScript ou JSON.
-  - `backendFormat?: "auto" | "csharp" | "typescript" | "json"` (default `"auto"`).
-  - `frontendFormat?: "auto" | "csharp" | "typescript" | "json"` (default `"auto"`).
-- **Retorno / Output:** `compatible`, `compatibilityScore` (0–100), `mismatches` (`TYPE_MISMATCH`, `MISSING_IN_FRONTEND`, `MISSING_IN_BACKEND`, `NULLABILITY_MISMATCH`) e patches (`typescriptInterface`, `csharpRecord`, `unifiedDiffSummary`).
+- **Objetivo:** Detectar drift de contrato entre Backend (C# `record`/classe ou JSON) e Frontend (TypeScript `interface`/`type` ou JSON).
+- **Parâmetros:** `backendSource` *(obrigatório)*, `frontendSource` *(obrigatório)*, `backendFormat?`, `frontendFormat?`.
+- **Retorno:** `compatible`, `compatibilityScore` (0–100), `mismatches` (`MISSING_IN_FRONTEND`, `MISSING_IN_BACKEND`, `TYPE_MISMATCH`, `NULLABILITY_MISMATCH`) e patches (`typescriptInterface`, `csharpRecord`, `unifiedDiffSummary`).
 
 ### 5. `cortex_error_autopsy`
-- **Função / Purpose:** Faz autópsia de stack traces .NET, Node.js/TypeScript, SQL Server e PostgreSQL, resolve arquivos locais, extrai contexto ao redor da linha de falha e sintetiza correção e teste unitário.
-- **Parâmetros / Parameters:**
-  - `stackTrace: string` *(obrigatório / required)* — Mensagem de exceção e stack trace bruto.
-  - `projectRoot?: string` — Raiz local do projeto para correlação de arquivos.
-  - `contextRadius?: number` (`0..50`, default `7`) — Quantidade de linhas antes e depois da linha do erro.
-- **Retorno / Output:** `runtime`, `exceptionType`, `sqlErrorCode` / `sqlDiagnosis`, `primaryFrame`, `codeContext` (com marcador `>>>`), `suspiciousExpressions`, `rootCause`, `defensiveFix` e `unitTestSuggestion` (`xUnit` ou `Vitest`).
+- **Objetivo:** Diagnosticar stack traces `.NET`, `Node.js/TypeScript`, `SQL Server` e `PostgreSQL`, correlacionando frames com arquivos locais.
+- **Parâmetros:** `stackTrace` *(obrigatório)*, `projectRoot?`, `contextRadius?` (`0..50`, padrão `7`).
+- **Retorno:** `runtime`, `exceptionType`, `sqlErrorCode`, `sqlDiagnosis`, `primaryFrame`, `codeContext` (com marcador `>>>`), `suspiciousExpressions`, `rootCause`, `defensiveFix` e `unitTestSuggestion` (`xUnit` ou `Vitest`).
 
 ---
 
 ## 6. Web Studio Workbench (`http://localhost:4321`)
 
-### 🇧🇷 Português
-Inicie o workbench local com:
+Inicie o workbench visual localmente com:
+
 ```bash
 npm run studio
-# ou / or:
+# ou pelo comando global:
 dev-cortex studio --port 4321
 ```
+
 Acesse **`http://127.0.0.1:4321`** (ou **`http://localhost:4321`**) no navegador.
 
-**Recursos da Interface (Cyber-Engineering Dark):**
-- **5 abas interativas**: *PR Gatekeeper*, *Polyglot Forge*, *SQL Surgeon*, *Contract Guard C#<->TS* e *Error Autopsy*.
-- **Botão "Load Enterprise Preset" em cada aba**: preenche em 1 clique cenários reais de produção (diff Dapper com N+1/SQLi/catch vazio; JSON ERP com `decimal`/datas/arrays; SQL lento com `SELECT *` + `UPPER` + `YEAR`; `OrderDto` com drift `decimal` vs `string`; stack trace `.NET SqlException 8152`).
-- **Indicadores visuais**: badge/gauge de Score (0–100) com código de cores (verde/âmbar/vermelho) e tags de severidade (`CRITICAL`, `HIGH`, `MEDIUM`).
-- **Botões "Copy" em 1 clique** em todos os artefatos gerados (PR Markdown, C# Records, Dapper Repo, ERP Sanitizer, TS+Zod, SQL DDL, Rewritten SQL, Index DDL, Patches, Defensive Fix e Unit Test).
+**Recursos da interface (Cyber-Engineering Dark):**
+- **5 abas interativas**: *PR Gatekeeper*, *Polyglot Forge*, *SQL Surgeon*, *Contract Guard C#<->TS* e *Error Autopsy*;
+- **Botão "Load Enterprise Preset" em cada aba**: preenche cenários corporativos realistas em 1 clique (diff Dapper com N+1/SQLi/catch vazio, JSON ERP com `decimal`/datas/arrays, SQL lento com `SELECT *` + `UPPER` + `YEAR`, `OrderDto` com drift `decimal` vs `string` e stack trace `.NET SqlException 8152`);
+- **Indicadores visuais de score (0–100)** com cores por severidade e badges (`CRITICAL`, `HIGH`, `MEDIUM`);
+- **Botões "Copy" em 1 clique** para todos os blocos de código, queries, índices, patches e testes gerados.
 
-**Endpoints REST da API Local (limite de payload JSON: 2 MB):**
-- `GET /api/health` → `{ ok: true, service: "dev-cortex-studio" }`
-- `POST /api/pr-audit` → `auditPrDiff(...)`
-- `POST /api/forge` → `forgePolyglotArtifacts(...)`
-- `POST /api/sql-surgeon` → `analyzeSqlQuery(...)`
-- `POST /api/contract-guard` → `compareContracts(...)`
-- `POST /api/autopsy` → `performErrorAutopsy(...)`
-
-### 🇺🇸 English
-Launch the local workbench with:
-```bash
-npm run studio
-# or:
-dev-cortex studio --port 4321
-```
-Open **`http://127.0.0.1:4321`** (or **`http://localhost:4321`**) in your browser.
-
-**Workbench Features (Cyber-Engineering Dark theme):**
-- **5 Interactive Tabs**: *PR Gatekeeper*, *Polyglot Forge*, *SQL Surgeon*, *Contract Guard C#<->TS*, and *Error Autopsy*.
-- **1-Click "Load Enterprise Preset"** per tab to populate realistic production inputs immediately.
-- **Visual Score Gauges (0–100)** with color-coded status (green/amber/red) and severity badges (`CRITICAL`, `HIGH`, `MEDIUM`).
-- **1-Click "Copy" Buttons** on every generated artifact and code snippet.
-
-**Local REST API Endpoints (2 MB JSON body limit):**
+**Endpoints REST da API local (limite JSON: 2 MB):**
 - `GET /api/health` → `{ ok: true, service: "dev-cortex-studio" }`
 - `POST /api/pr-audit` → `auditPrDiff(...)`
 - `POST /api/forge` → `forgePolyglotArtifacts(...)`
