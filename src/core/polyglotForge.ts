@@ -64,6 +64,10 @@ interface InternalField {
   scale?: number;
   isDateOnly?: boolean;
   hasTimezoneOffset?: boolean;
+  isLocalDatetime?: boolean;
+  isLooseGuid?: boolean;
+  customTsBaseType?: string;
+  customBaseZodExpr?: string;
   isUnboundedText?: boolean;
   explicitPostgresType?: string;
   explicitSqlServerType?: string;
@@ -118,12 +122,15 @@ interface ParsedSqlColumn {
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+const RFC_UUID_REGEX =
+  /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$/i;
+
 const ISO_DATE_ONLY_REGEX = /^\d{4}-\d{2}-\d{2}$/;
 
 const ISO_DATETIME_REGEX =
-  /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})?$/i;
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:\d{2})?$/i;
 
-const ISO_OFFSET_REGEX = /[+-]\d{2}:?\d{2}$/;
+const ISO_OFFSET_REGEX = /[+-]\d{2}:\d{2}$/;
 
 const DECIMAL_SEMANTIC_TOKENS = new Set([
   "price",
@@ -194,6 +201,28 @@ const CSHARP_RESERVED_MEMBER_NAMES = new Set([
   "EqualityContract",
 ]);
 
+const CSHARP_RESERVED_KEYWORDS = new Set([
+  "abstract", "as", "await", "base", "bool", "break", "byte", "case", "catch", "char",
+  "checked", "class", "const", "continue", "decimal", "default", "delegate",
+  "do", "double", "else", "enum", "event", "explicit", "extern", "false",
+  "finally", "fixed", "float", "for", "foreach", "goto", "if", "implicit",
+  "in", "int", "interface", "internal", "is", "lock", "long", "namespace",
+  "new", "null", "object", "operator", "out", "override", "params", "private",
+  "protected", "public", "readonly", "ref", "return", "sbyte", "sealed",
+  "short", "sizeof", "stackalloc", "static", "string", "struct", "switch",
+  "this", "throw", "true", "try", "typeof", "uint", "ulong", "unchecked",
+  "unsafe", "ushort", "using", "virtual", "void", "volatile", "while",
+]);
+
+const RESERVED_REPO_PARAM_NAMES = new Set([
+  "transaction",
+  "cancellationToken",
+  "parameters",
+  "command",
+  "row",
+  "entity",
+]);
+
 const IRREGULAR_SINGULARS: Record<string, string> = {
   addresses: "address",
   statuses: "status",
@@ -248,7 +277,11 @@ function splitIdentifierWords(raw: string): string[] {
     .filter((w) => w.length > 0);
 }
 
-function toPascalCase(raw: string, fallback = "GeneratedEntity"): string {
+function toPascalCase(
+  raw: string,
+  fallback = "GeneratedEntity",
+  digitPrefix = "Entity"
+): string {
   const words = splitIdentifierWords(raw);
   if (words.length === 0) return fallback;
 
@@ -260,7 +293,7 @@ function toPascalCase(raw: string, fallback = "GeneratedEntity"): string {
     .join("");
 
   if (/^\d/.test(joined)) {
-    return `Entity${joined}`;
+    return `${digitPrefix}${joined}`;
   }
   return joined;
 }
@@ -356,10 +389,7 @@ function sanitizeCSharpPropertyName(
   enclosingEntityName: string,
   usedNames: Set<string>
 ): string {
-  let candidate = toPascalCase(rawName, "Field");
-  if (/^\d/.test(candidate)) {
-    candidate = `Field${candidate}`;
-  }
+  let candidate = toPascalCase(rawName, "Field", "Field");
   if (
     candidate === enclosingEntityName ||
     CSHARP_RESERVED_MEMBER_NAMES.has(candidate)
@@ -403,41 +433,112 @@ function stripSqlComments(sql: string): string {
   let i = 0;
   let inSingleQuote = false;
   let inDoubleQuote = false;
+  let inBracket = false;
+  let inBacktick = false;
 
   while (i < sql.length) {
     const ch = sql[i];
     const next = sql[i + 1];
 
-    if (!inDoubleQuote && ch === "'") {
-      inSingleQuote = !inSingleQuote;
+    if (inSingleQuote) {
+      result += ch;
+      if (ch === "'" && next === "'") {
+        result += next;
+        i += 2;
+        continue;
+      }
+      if (ch === "'") {
+        inSingleQuote = false;
+      }
+      i++;
+      continue;
+    }
+
+    if (inDoubleQuote) {
+      result += ch;
+      if (ch === '"' && next === '"') {
+        result += next;
+        i += 2;
+        continue;
+      }
+      if (ch === '"') {
+        inDoubleQuote = false;
+      }
+      i++;
+      continue;
+    }
+
+    if (inBracket) {
+      result += ch;
+      if (ch === "]" && next === "]") {
+        result += next;
+        i += 2;
+        continue;
+      }
+      if (ch === "]") {
+        inBracket = false;
+      }
+      i++;
+      continue;
+    }
+
+    if (inBacktick) {
+      result += ch;
+      if (ch === "`" && next === "`") {
+        result += next;
+        i += 2;
+        continue;
+      }
+      if (ch === "`") {
+        inBacktick = false;
+      }
+      i++;
+      continue;
+    }
+
+    if (ch === "'") {
+      inSingleQuote = true;
       result += ch;
       i++;
       continue;
     }
 
-    if (!inSingleQuote && ch === '"') {
-      inDoubleQuote = !inDoubleQuote;
+    if (ch === '"') {
+      inDoubleQuote = true;
       result += ch;
       i++;
       continue;
     }
 
-    if (!inSingleQuote && !inDoubleQuote) {
-      if (ch === "-" && next === "-") {
-        while (i < sql.length && sql[i] !== "\n") {
-          i++;
-        }
-        continue;
+    if (ch === "[") {
+      inBracket = true;
+      result += ch;
+      i++;
+      continue;
+    }
+
+    if (ch === "`") {
+      inBacktick = true;
+      result += ch;
+      i++;
+      continue;
+    }
+
+    if (ch === "-" && next === "-") {
+      while (i < sql.length && sql[i] !== "\n") {
+        i++;
       }
-      if (ch === "/" && next === "*") {
-        i += 2;
-        while (i < sql.length && !(sql[i] === "*" && sql[i + 1] === "/")) {
-          i++;
-        }
-        i += 2;
-        result += " ";
-        continue;
+      continue;
+    }
+
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < sql.length && !(sql[i] === "*" && sql[i + 1] === "/")) {
+        i++;
       }
+      i = i < sql.length ? i + 2 : sql.length;
+      result += " ";
+      continue;
     }
 
     result += ch;
@@ -490,28 +591,52 @@ function inferStringSampleKind(value: string): {
   kind: "guid" | "datetime" | "string";
   isDateOnly: boolean;
   hasTimezoneOffset: boolean;
+  isLocalDatetime: boolean;
+  isRfcUuid: boolean;
 } {
   const trimmed = value.trim();
   if (UUID_REGEX.test(trimmed)) {
-    return { kind: "guid", isDateOnly: false, hasTimezoneOffset: false };
+    return {
+      kind: "guid",
+      isDateOnly: false,
+      hasTimezoneOffset: false,
+      isLocalDatetime: false,
+      isRfcUuid: RFC_UUID_REGEX.test(trimmed),
+    };
   }
 
   if (ISO_DATE_ONLY_REGEX.test(trimmed) && isValidIsoDateParts(trimmed)) {
-    return { kind: "datetime", isDateOnly: true, hasTimezoneOffset: false };
+    return {
+      kind: "datetime",
+      isDateOnly: true,
+      hasTimezoneOffset: false,
+      isLocalDatetime: false,
+      isRfcUuid: false,
+    };
   }
 
   if (ISO_DATETIME_REGEX.test(trimmed)) {
     const datePart = trimmed.slice(0, 10);
     if (isValidIsoDateParts(datePart) && !Number.isNaN(Date.parse(trimmed))) {
+      const hasOffset = ISO_OFFSET_REGEX.test(trimmed);
+      const hasUtcZ = /Z$/i.test(trimmed);
       return {
         kind: "datetime",
         isDateOnly: false,
-        hasTimezoneOffset: ISO_OFFSET_REGEX.test(trimmed),
+        hasTimezoneOffset: hasOffset,
+        isLocalDatetime: !hasOffset && !hasUtcZ,
+        isRfcUuid: false,
       };
     }
   }
 
-  return { kind: "string", isDateOnly: false, hasTimezoneOffset: false };
+  return {
+    kind: "string",
+    isDateOnly: false,
+    hasTimezoneOffset: false,
+    isLocalDatetime: false,
+    isRfcUuid: false,
+  };
 }
 
 function isDecimalSemanticName(fieldName: string): boolean {
@@ -547,40 +672,248 @@ function widenPrimitiveKinds(a: FieldKind, b: FieldKind): FieldKind {
   return "string";
 }
 
+interface MixedSampleInference {
+  inferredKind: FieldKind;
+  maxLength?: number;
+  isDateOnly?: boolean;
+  hasTimezoneOffset?: boolean;
+  isLocalDatetime?: boolean;
+  isLooseGuid?: boolean;
+  customTsBaseType?: string;
+  customBaseZodExpr?: string;
+}
+
+function resolveDatetimeSamples(
+  strInfos: Array<{ isDateOnly: boolean; hasTimezoneOffset: boolean; isLocalDatetime: boolean }>
+): {
+  isDateOnly: boolean;
+  hasTimezoneOffset: boolean;
+  isLocalDatetime: boolean;
+  customBaseZodExpr?: string;
+} {
+  let hasDateOnly = false;
+  let hasUtcZ = false;
+  let hasOffset = false;
+  let hasLocal = false;
+
+  for (const info of strInfos) {
+    if (info.isDateOnly) hasDateOnly = true;
+    else if (info.hasTimezoneOffset) hasOffset = true;
+    else if (info.isLocalDatetime) hasLocal = true;
+    else hasUtcZ = true;
+  }
+
+  if (hasDateOnly && !hasUtcZ && !hasOffset && !hasLocal) {
+    return { isDateOnly: true, hasTimezoneOffset: false, isLocalDatetime: false };
+  }
+  if (!hasDateOnly && !hasOffset && !hasLocal && hasUtcZ) {
+    return { isDateOnly: false, hasTimezoneOffset: false, isLocalDatetime: false };
+  }
+  if (!hasDateOnly && !hasLocal && hasOffset) {
+    return { isDateOnly: false, hasTimezoneOffset: true, isLocalDatetime: false };
+  }
+  if (!hasDateOnly && !hasOffset && hasLocal) {
+    return { isDateOnly: false, hasTimezoneOffset: false, isLocalDatetime: true };
+  }
+
+  const variants: string[] = [];
+  if (hasDateOnly) variants.push("z.iso.date()");
+  if (hasOffset) variants.push("z.iso.datetime({ offset: true })");
+  else if (hasUtcZ && !hasLocal) variants.push("z.iso.datetime()");
+  if (hasLocal) variants.push("z.iso.datetime({ local: true })");
+
+  return {
+    isDateOnly: false,
+    hasTimezoneOffset: hasOffset,
+    isLocalDatetime: hasLocal && !hasOffset,
+    customBaseZodExpr: variants.length > 1 ? `z.union([${variants.join(", ")}])` : variants[0],
+  };
+}
+
+function inferMixedJsonSamples(
+  samples: unknown[],
+  fieldName: string,
+  maxStringLengthDefault: number
+): MixedSampleInference {
+  type RuntimeBucket = "boolean" | "number" | "string" | "object" | "array";
+  const bucketOrder: RuntimeBucket[] = [];
+  const addBucket = (b: RuntimeBucket): void => {
+    if (!bucketOrder.includes(b)) bucketOrder.push(b);
+  };
+
+  const numberKinds: Array<"int" | "long" | "decimal"> = [];
+  const stringInfos: Array<{
+    kind: "guid" | "datetime" | "string";
+    isDateOnly: boolean;
+    hasTimezoneOffset: boolean;
+    isLocalDatetime: boolean;
+    isRfcUuid: boolean;
+  }> = [];
+
+  for (const sample of samples) {
+    if (typeof sample === "boolean") {
+      addBucket("boolean");
+    } else if (typeof sample === "number") {
+      addBucket("number");
+      numberKinds.push(inferNumberKind(sample, fieldName));
+    } else if (typeof sample === "string") {
+      addBucket("string");
+      stringInfos.push(inferStringSampleKind(sample));
+    } else if (Array.isArray(sample)) {
+      addBucket("array");
+    } else if (isPlainObject(sample)) {
+      addBucket("object");
+    }
+  }
+
+  if (bucketOrder.length === 1) {
+    const only = bucketOrder[0];
+    if (only === "boolean") {
+      return { inferredKind: "boolean" };
+    }
+    if (only === "number") {
+      let numKind: FieldKind = numberKinds[0] ?? "int";
+      for (let i = 1; i < numberKinds.length; i++) {
+        numKind = widenPrimitiveKinds(numKind, numberKinds[i]);
+      }
+      return { inferredKind: numKind };
+    }
+    if (only === "string") {
+      let strKind: FieldKind = stringInfos[0]?.kind ?? "string";
+      for (let i = 1; i < stringInfos.length; i++) {
+        strKind = widenPrimitiveKinds(strKind, stringInfos[i].kind);
+      }
+      if (strKind === "datetime") {
+        const dt = resolveDatetimeSamples(stringInfos);
+        return {
+          inferredKind: "datetime",
+          isDateOnly: dt.isDateOnly,
+          hasTimezoneOffset: dt.hasTimezoneOffset,
+          isLocalDatetime: dt.isLocalDatetime,
+          customBaseZodExpr: dt.customBaseZodExpr,
+        };
+      }
+      return {
+        inferredKind: strKind,
+        maxLength: strKind === "string" ? maxStringLengthDefault : undefined,
+        isLooseGuid:
+          strKind === "guid"
+            ? !stringInfos.every((s) => s.kind === "guid" && s.isRfcUuid)
+            : undefined,
+      };
+    }
+  }
+
+  const tsVariants: string[] = [];
+  const zodVariants: string[] = [];
+
+  for (const bucket of bucketOrder) {
+    switch (bucket) {
+      case "boolean":
+        tsVariants.push("boolean");
+        zodVariants.push("z.boolean()");
+        break;
+      case "number": {
+        let numKind: FieldKind = numberKinds[0] ?? "int";
+        for (let i = 1; i < numberKinds.length; i++) {
+          numKind = widenPrimitiveKinds(numKind, numberKinds[i]);
+        }
+        tsVariants.push("number");
+        zodVariants.push(numKind === "decimal" ? "z.number()" : "z.number().int()");
+        break;
+      }
+      case "string": {
+        let strKind: FieldKind = stringInfos[0]?.kind ?? "string";
+        for (let i = 1; i < stringInfos.length; i++) {
+          strKind = widenPrimitiveKinds(strKind, stringInfos[i].kind);
+        }
+        tsVariants.push("string");
+        if (strKind === "guid") {
+          const allRfcUuid = stringInfos.every((s) => s.kind === "guid" && s.isRfcUuid);
+          zodVariants.push(allRfcUuid ? "z.uuid()" : "z.guid()");
+        } else if (strKind === "datetime") {
+          const dt = resolveDatetimeSamples(stringInfos);
+          if (dt.customBaseZodExpr) {
+            zodVariants.push(dt.customBaseZodExpr);
+          } else if (dt.isDateOnly) {
+            zodVariants.push("z.iso.date()");
+          } else if (dt.hasTimezoneOffset) {
+            zodVariants.push("z.iso.datetime({ offset: true })");
+          } else if (dt.isLocalDatetime) {
+            zodVariants.push("z.iso.datetime({ local: true })");
+          } else {
+            zodVariants.push("z.iso.datetime()");
+          }
+        } else {
+          zodVariants.push(`z.string().max(${maxStringLengthDefault})`);
+        }
+        break;
+      }
+      case "object":
+        tsVariants.push("{ [key: string]: unknown }");
+        zodVariants.push("z.record(z.string(), z.unknown())");
+        break;
+      case "array":
+        tsVariants.push("unknown[]");
+        zodVariants.push("z.array(z.unknown())");
+        break;
+    }
+  }
+
+  return {
+    inferredKind: "object",
+    customTsBaseType: tsVariants.join(" | "),
+    customBaseZodExpr:
+      zodVariants.length > 1 ? `z.union([${zodVariants.join(", ")}])` : zodVariants[0],
+  };
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 class EntityRegistry {
-  private readonly usedNames = new Set<string>();
+  private readonly usedTypeNames = new Set<string>();
   public readonly childEntities: EntityModel[] = [];
 
   constructor(rootEntityName: string) {
-    this.usedNames.add(rootEntityName);
+    this.reserve(rootEntityName);
+  }
+
+  private canReserve(candidate: string): boolean {
+    return (
+      !this.usedTypeNames.has(candidate) &&
+      !this.usedTypeNames.has(`${candidate}Input`)
+    );
+  }
+
+  private reserve(name: string): void {
+    this.usedTypeNames.add(name);
+    this.usedTypeNames.add(`${name}Input`);
   }
 
   allocateChildName(parentName: string, rawFieldName: string, singularize: boolean): string {
     const baseSource = singularize
       ? singularizeIdentifier(rawFieldName)
       : rawFieldName;
-    let candidate = toPascalCase(baseSource, "NestedItem");
-    if (!this.usedNames.has(candidate)) {
-      this.usedNames.add(candidate);
+    const candidate = toPascalCase(baseSource, "NestedItem");
+    if (this.canReserve(candidate)) {
+      this.reserve(candidate);
       return candidate;
     }
 
     const prefixed = `${parentName}${candidate}`;
-    if (!this.usedNames.has(prefixed)) {
-      this.usedNames.add(prefixed);
+    if (this.canReserve(prefixed)) {
+      this.reserve(prefixed);
       return prefixed;
     }
 
     let suffix = 2;
-    while (this.usedNames.has(`${prefixed}${suffix}`)) {
+    while (!this.canReserve(`${prefixed}${suffix}`)) {
       suffix++;
     }
     const finalName = `${prefixed}${suffix}`;
-    this.usedNames.add(finalName);
+    this.reserve(finalName);
     return finalName;
   }
 }
@@ -622,7 +955,7 @@ function buildSqlAndCodeTypes(
       tsBaseType = "string";
       postgresType = field.explicitPostgresType ?? "UUID";
       sqlServerType = field.explicitSqlServerType ?? "UNIQUEIDENTIFIER";
-      baseZodExpr = "z.string().uuid()";
+      baseZodExpr = field.isLooseGuid ? "z.guid()" : "z.uuid()";
       break;
 
     case "datetime":
@@ -631,15 +964,19 @@ function buildSqlAndCodeTypes(
       if (field.isDateOnly) {
         postgresType = field.explicitPostgresType ?? "DATE";
         sqlServerType = field.explicitSqlServerType ?? "DATE";
-        baseZodExpr = "z.string().date()";
+        baseZodExpr = "z.iso.date()";
       } else if (field.hasTimezoneOffset) {
         postgresType = field.explicitPostgresType ?? "TIMESTAMPTZ";
         sqlServerType = field.explicitSqlServerType ?? "DATETIMEOFFSET(3)";
-        baseZodExpr = "z.string().datetime({ offset: true })";
+        baseZodExpr = "z.iso.datetime({ offset: true })";
+      } else if (field.isLocalDatetime) {
+        postgresType = field.explicitPostgresType ?? "TIMESTAMPTZ";
+        sqlServerType = field.explicitSqlServerType ?? "DATETIME2(3)";
+        baseZodExpr = "z.iso.datetime({ local: true })";
       } else {
         postgresType = field.explicitPostgresType ?? "TIMESTAMPTZ";
         sqlServerType = field.explicitSqlServerType ?? "DATETIME2(3)";
-        baseZodExpr = "z.string().datetime()";
+        baseZodExpr = "z.iso.datetime()";
       }
       break;
 
@@ -698,9 +1035,13 @@ function buildSqlAndCodeTypes(
         csharpBaseType = field.childEntityName;
         tsBaseType = field.childEntityName;
         baseZodExpr = `${field.childEntityName}Schema`;
+      } else if (field.customTsBaseType) {
+        csharpBaseType = "object";
+        tsBaseType = field.customTsBaseType;
+        baseZodExpr = field.customBaseZodExpr ?? "z.unknown()";
       } else {
         csharpBaseType = "Dictionary<string, object?>";
-        tsBaseType = "Record<string, unknown>";
+        tsBaseType = "{ [key: string]: unknown }";
         baseZodExpr = "z.record(z.string(), z.unknown())";
       }
       postgresType = field.explicitPostgresType ?? "JSONB";
@@ -723,6 +1064,13 @@ function buildSqlAndCodeTypes(
       postgresType = field.explicitPostgresType ?? "JSONB";
       sqlServerType = field.explicitSqlServerType ?? "NVARCHAR(MAX)";
       break;
+  }
+
+  if (field.customTsBaseType) {
+    tsBaseType = field.customTsBaseType;
+  }
+  if (field.customBaseZodExpr) {
+    baseZodExpr = field.customBaseZodExpr;
   }
 
   const csharpType = formatCSharpType(csharpBaseType, field.nullable);
@@ -788,8 +1136,8 @@ function inferArrayElementInfo(
           ? "Dictionary<string, object?>?"
           : "Dictionary<string, object?>",
         tsType: hasNull
-          ? "Record<string, unknown> | null"
-          : "Record<string, unknown>",
+          ? "{ [key: string]: unknown } | null"
+          : "{ [key: string]: unknown }",
         zodExpr: hasNull
           ? "z.record(z.string(), z.unknown()).nullable()"
           : "z.record(z.string(), z.unknown())",
@@ -844,35 +1192,12 @@ function inferArrayElementInfo(
     };
   }
 
-  let inferredKind: FieldKind | null = null;
-  let allDateOnly = true;
-  let anyOffset = false;
+  const mixed = inferMixedJsonSamples(
+    nonNullItems,
+    singularizeIdentifier(fieldName),
+    maxStringLengthDefault
+  );
 
-  for (const item of nonNullItems) {
-    let itemKind: FieldKind = "string";
-    if (typeof item === "boolean") {
-      itemKind = "boolean";
-    } else if (typeof item === "number") {
-      itemKind = inferNumberKind(item, singularizeIdentifier(fieldName));
-    } else if (typeof item === "string") {
-      const strInfo = inferStringSampleKind(item);
-      itemKind = strInfo.kind;
-      if (itemKind === "datetime") {
-        if (!strInfo.isDateOnly) allDateOnly = false;
-        if (strInfo.hasTimezoneOffset) anyOffset = true;
-      }
-    } else if (isPlainObject(item)) {
-      itemKind = "object";
-    }
-
-    inferredKind = inferredKind
-      ? widenPrimitiveKinds(inferredKind, itemKind)
-      : itemKind;
-  }
-
-  const finalKind = inferredKind ?? "string";
-  const maxLength =
-    finalKind === "string" ? maxStringLengthDefault : undefined;
   const dummy = buildSqlAndCodeTypes(
     {
       originalName: fieldName,
@@ -880,13 +1205,17 @@ function inferArrayElementInfo(
       camelName: toCamelCase(fieldName),
       wireName: fieldName,
       sqlColumnName: toSnakeCase(fieldName),
-      inferredKind: finalKind,
+      inferredKind: mixed.inferredKind,
       nullable: hasNull,
       isPrimaryKey: false,
       isIdentity: false,
-      maxLength,
-      isDateOnly: finalKind === "datetime" ? allDateOnly : undefined,
-      hasTimezoneOffset: finalKind === "datetime" ? anyOffset : undefined,
+      maxLength: mixed.maxLength,
+      isDateOnly: mixed.isDateOnly,
+      hasTimezoneOffset: mixed.hasTimezoneOffset,
+      isLocalDatetime: mixed.isLocalDatetime,
+      isLooseGuid: mixed.isLooseGuid,
+      customTsBaseType: mixed.customTsBaseType,
+      customBaseZodExpr: mixed.customBaseZodExpr,
     },
     maxStringLengthDefault
   );
@@ -896,9 +1225,9 @@ function inferArrayElementInfo(
     : dummy.zodExpr;
 
   return {
-    kind: finalKind,
+    kind: mixed.inferredKind,
     nullable: hasNull,
-    maxLength,
+    maxLength: mixed.maxLength,
     isDateOnly: dummy.isDateOnly,
     hasTimezoneOffset: dummy.hasTimezoneOffset,
     csharpType: dummy.csharpType,
@@ -940,6 +1269,7 @@ function buildEntityFromJsonObjects(
 
   const usedCSharpNames = new Set<string>();
   const usedCamelNames = new Set<string>();
+  const usedSqlNames = new Set<string>();
   const fields: InternalField[] = [];
 
   for (const acc of accumulators.values()) {
@@ -950,12 +1280,23 @@ function buildEntityFromJsonObjects(
       usedCSharpNames
     );
     const camelName = makeUniqueCamelName(acc.originalName, usedCamelNames);
-    const sqlColumnName = toSnakeCase(acc.originalName, camelName);
+    const baseSqlName = toSnakeCase(acc.originalName, camelName);
+    let sqlColumnName = baseSqlName;
+    let sqlSuffix = 2;
+    while (usedSqlNames.has(sqlColumnName.toLowerCase())) {
+      sqlColumnName = `${baseSqlName}_${sqlSuffix}`;
+      sqlSuffix++;
+    }
+    usedSqlNames.add(sqlColumnName.toLowerCase());
 
     let inferredKind: FieldKind = "string";
     let maxLength: number | undefined;
-    let isDateOnly = true;
-    let hasTimezoneOffset = false;
+    let isDateOnly: boolean | undefined;
+    let hasTimezoneOffset: boolean | undefined;
+    let isLocalDatetime: boolean | undefined;
+    let isLooseGuid: boolean | undefined;
+    let customTsBaseType: string | undefined;
+    let customBaseZodExpr: string | undefined;
     let childEntityName: string | undefined;
     let elementTypeInfo: ElementTypeInfo | undefined;
 
@@ -994,33 +1335,19 @@ function buildEntityFromJsonObjects(
         childEntityName = elementTypeInfo.childEntityName;
       }
     } else {
-      let currentKind: FieldKind | null = null;
-      for (const sample of acc.samples) {
-        let sampleKind: FieldKind = "string";
-        if (typeof sample === "boolean") {
-          sampleKind = "boolean";
-        } else if (typeof sample === "number") {
-          sampleKind = inferNumberKind(sample, acc.originalName);
-        } else if (typeof sample === "string") {
-          const strKind = inferStringSampleKind(sample);
-          sampleKind = strKind.kind;
-          if (sampleKind === "datetime") {
-            if (!strKind.isDateOnly) isDateOnly = false;
-            if (strKind.hasTimezoneOffset) hasTimezoneOffset = true;
-          }
-        } else if (isPlainObject(sample)) {
-          sampleKind = "object";
-        } else if (Array.isArray(sample)) {
-          sampleKind = "array";
-        }
-        currentKind = currentKind
-          ? widenPrimitiveKinds(currentKind, sampleKind)
-          : sampleKind;
-      }
-      inferredKind = currentKind ?? "string";
-      if (inferredKind === "string") {
-        maxLength = maxStringLengthDefault;
-      }
+      const mixed = inferMixedJsonSamples(
+        acc.samples,
+        acc.originalName,
+        maxStringLengthDefault
+      );
+      inferredKind = mixed.inferredKind;
+      maxLength = mixed.maxLength;
+      isDateOnly = mixed.isDateOnly;
+      hasTimezoneOffset = mixed.hasTimezoneOffset;
+      isLocalDatetime = mixed.isLocalDatetime;
+      isLooseGuid = mixed.isLooseGuid;
+      customTsBaseType = mixed.customTsBaseType;
+      customBaseZodExpr = mixed.customBaseZodExpr;
     }
 
     fields.push(
@@ -1036,9 +1363,12 @@ function buildEntityFromJsonObjects(
           isPrimaryKey: false,
           isIdentity: false,
           maxLength,
-          isDateOnly: inferredKind === "datetime" ? isDateOnly : undefined,
-          hasTimezoneOffset:
-            inferredKind === "datetime" ? hasTimezoneOffset : undefined,
+          isDateOnly,
+          hasTimezoneOffset,
+          isLocalDatetime,
+          isLooseGuid,
+          customTsBaseType,
+          customBaseZodExpr,
           childEntityName,
           elementTypeInfo,
         },
@@ -1109,10 +1439,15 @@ function parseJsonInput(
   if (isPlainObject(parsed)) {
     objects = [parsed];
   } else if (Array.isArray(parsed)) {
+    if (parsed.length === 0) {
+      throw new Error(
+        "JSON array inputSource must contain at least one object to infer an entity schema."
+      );
+    }
     const validObjects = parsed.filter((item): item is Record<string, unknown> =>
       isPlainObject(item)
     );
-    if (parsed.length > 0 && validObjects.length === 0) {
+    if (validObjects.length === 0) {
       throw new Error(
         "JSON array inputSource must contain objects to infer an entity schema."
       );
@@ -1137,6 +1472,12 @@ function parseJsonInput(
     true
   );
 
+  if (rootEntity.fields.length === 0) {
+    throw new Error(
+      "JSON object inputSource must contain at least one property to infer an entity schema."
+    );
+  }
+
   return {
     rootEntity,
     childEntities: registry.childEntities,
@@ -1145,12 +1486,14 @@ function parseJsonInput(
 
 function unquoteSqlIdentifier(raw: string): string {
   const trimmed = raw.trim();
-  if (
-    (trimmed.startsWith("[") && trimmed.endsWith("]")) ||
-    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-    (trimmed.startsWith("`") && trimmed.endsWith("`"))
-  ) {
-    return trimmed.slice(1, -1).trim();
+  if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+    return trimmed.slice(1, -1).replace(/\]\]/g, "]").trim();
+  }
+  if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    return trimmed.slice(1, -1).replace(/""/g, '"').trim();
+  }
+  if (trimmed.startsWith("`") && trimmed.endsWith("`")) {
+    return trimmed.slice(1, -1).replace(/``/g, "`").trim();
   }
   return trimmed;
 }
@@ -1161,16 +1504,19 @@ function splitQualifiedTableName(rawHeader: string): {
 } {
   const parts: string[] = [];
   let current = "";
-  let quoteChar: string | null = null;
+  let quoteChar: "[" | '"' | "`" | null = null;
 
   for (let i = 0; i < rawHeader.length; i++) {
     const ch = rawHeader[i];
     if (quoteChar) {
       current += ch;
-      if (
-        (quoteChar === "[" && ch === "]") ||
-        (quoteChar !== "[" && ch === quoteChar)
-      ) {
+      const closeChar = quoteChar === "[" ? "]" : quoteChar;
+      if (ch === closeChar) {
+        if (rawHeader[i + 1] === closeChar) {
+          current += rawHeader[i + 1];
+          i++;
+          continue;
+        }
         quoteChar = null;
       }
       continue;
@@ -1209,10 +1555,11 @@ function findMatchingParenIndex(sql: string, openIndex: number): number {
   let inSingleQuote = false;
   let inDoubleQuote = false;
   let inBracket = false;
+  let inBacktick = false;
 
   for (let i = openIndex; i < sql.length; i++) {
     const ch = sql[i];
-    if (!inDoubleQuote && !inBracket && ch === "'") {
+    if (!inDoubleQuote && !inBracket && !inBacktick && ch === "'") {
       if (inSingleQuote && sql[i + 1] === "'") {
         i++;
         continue;
@@ -1222,21 +1569,39 @@ function findMatchingParenIndex(sql: string, openIndex: number): number {
     }
     if (inSingleQuote) continue;
 
-    if (!inBracket && ch === '"') {
+    if (!inBracket && !inBacktick && ch === '"') {
+      if (inDoubleQuote && sql[i + 1] === '"') {
+        i++;
+        continue;
+      }
       inDoubleQuote = !inDoubleQuote;
       continue;
     }
     if (inDoubleQuote) continue;
 
-    if (ch === "[") {
+    if (!inBacktick && ch === "[" && !inBracket) {
       inBracket = true;
       continue;
     }
     if (ch === "]" && inBracket) {
+      if (sql[i + 1] === "]") {
+        i++;
+        continue;
+      }
       inBracket = false;
       continue;
     }
     if (inBracket) continue;
+
+    if (ch === "`") {
+      if (inBacktick && sql[i + 1] === "`") {
+        i++;
+        continue;
+      }
+      inBacktick = !inBacktick;
+      continue;
+    }
+    if (inBacktick) continue;
 
     if (ch === "(") depth++;
     else if (ch === ")") {
@@ -1254,10 +1619,11 @@ function splitTopLevelSqlItems(body: string): string[] {
   let inSingleQuote = false;
   let inDoubleQuote = false;
   let inBracket = false;
+  let inBacktick = false;
 
   for (let i = 0; i < body.length; i++) {
     const ch = body[i];
-    if (!inDoubleQuote && !inBracket && ch === "'") {
+    if (!inDoubleQuote && !inBracket && !inBacktick && ch === "'") {
       current += ch;
       if (inSingleQuote && body[i + 1] === "'") {
         current += body[i + 1];
@@ -1272,9 +1638,14 @@ function splitTopLevelSqlItems(body: string): string[] {
       continue;
     }
 
-    if (!inBracket && ch === '"') {
-      inDoubleQuote = !inDoubleQuote;
+    if (!inBracket && !inBacktick && ch === '"') {
       current += ch;
+      if (inDoubleQuote && body[i + 1] === '"') {
+        current += body[i + 1];
+        i++;
+        continue;
+      }
+      inDoubleQuote = !inDoubleQuote;
       continue;
     }
     if (inDoubleQuote) {
@@ -1282,17 +1653,37 @@ function splitTopLevelSqlItems(body: string): string[] {
       continue;
     }
 
-    if (ch === "[") {
+    if (!inBacktick && ch === "[" && !inBracket) {
       inBracket = true;
       current += ch;
       continue;
     }
     if (ch === "]" && inBracket) {
-      inBracket = false;
       current += ch;
+      if (body[i + 1] === "]") {
+        current += body[i + 1];
+        i++;
+        continue;
+      }
+      inBracket = false;
       continue;
     }
     if (inBracket) {
+      current += ch;
+      continue;
+    }
+
+    if (ch === "`") {
+      current += ch;
+      if (inBacktick && body[i + 1] === "`") {
+        current += body[i + 1];
+        i++;
+        continue;
+      }
+      inBacktick = !inBacktick;
+      continue;
+    }
+    if (inBacktick) {
       current += ch;
       continue;
     }
@@ -1315,17 +1706,191 @@ function splitTopLevelSqlItems(body: string): string[] {
   return items;
 }
 
+function splitSqlStatements(sql: string): string[] {
+  const statements: string[] = [];
+  let current = "";
+  let inSingleQuote = false;
+  let inDoubleQuote = false;
+  let inBracket = false;
+  let inBacktick = false;
+
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i];
+    if (!inDoubleQuote && !inBracket && !inBacktick && ch === "'") {
+      current += ch;
+      if (inSingleQuote && sql[i + 1] === "'") {
+        current += sql[i + 1];
+        i++;
+        continue;
+      }
+      inSingleQuote = !inSingleQuote;
+      continue;
+    }
+    if (inSingleQuote) {
+      current += ch;
+      continue;
+    }
+
+    if (!inBracket && !inBacktick && ch === '"') {
+      current += ch;
+      if (inDoubleQuote && sql[i + 1] === '"') {
+        current += sql[i + 1];
+        i++;
+        continue;
+      }
+      inDoubleQuote = !inDoubleQuote;
+      continue;
+    }
+    if (inDoubleQuote) {
+      current += ch;
+      continue;
+    }
+
+    if (!inBacktick && ch === "[" && !inBracket) {
+      inBracket = true;
+      current += ch;
+      continue;
+    }
+    if (ch === "]" && inBracket) {
+      current += ch;
+      if (sql[i + 1] === "]") {
+        current += sql[i + 1];
+        i++;
+        continue;
+      }
+      inBracket = false;
+      continue;
+    }
+    if (inBracket) {
+      current += ch;
+      continue;
+    }
+
+    if (ch === "`") {
+      current += ch;
+      if (inBacktick && sql[i + 1] === "`") {
+        current += sql[i + 1];
+        i++;
+        continue;
+      }
+      inBacktick = !inBacktick;
+      continue;
+    }
+    if (inBacktick) {
+      current += ch;
+      continue;
+    }
+
+    if (ch === ";") {
+      if (current.trim()) statements.push(current.trim());
+      current = "";
+      continue;
+    }
+
+    if (i === 0 || /[\s;]/.test(sql[i - 1])) {
+      const goMatch = /^GO(?:\s+\d+)?(?=\s|;|$)/i.exec(sql.slice(i));
+      if (goMatch) {
+        if (current.trim()) statements.push(current.trim());
+        current = "";
+        i += goMatch[0].length - 1;
+        continue;
+      }
+    }
+
+    current += ch;
+  }
+
+  if (current.trim()) {
+    statements.push(current.trim());
+  }
+  return statements;
+}
+
+const SQL_TYPE_KEYWORDS_AFTER_KEYWORD_COL = new Set([
+  "VARCHAR",
+  "NVARCHAR",
+  "CHAR",
+  "NCHAR",
+  "CHARACTER",
+  "NATIONAL",
+  "TEXT",
+  "NTEXT",
+  "CITEXT",
+  "DECIMAL",
+  "NUMERIC",
+  "MONEY",
+  "SMALLMONEY",
+  "FLOAT",
+  "REAL",
+  "DOUBLE",
+  "INT",
+  "INTEGER",
+  "BIGINT",
+  "SMALLINT",
+  "TINYINT",
+  "BIT",
+  "BOOLEAN",
+  "BOOL",
+  "DATE",
+  "TIME",
+  "TIMESTAMP",
+  "TIMESTAMPTZ",
+  "DATETIME",
+  "DATETIME2",
+  "DATETIMEOFFSET",
+  "UUID",
+  "UNIQUEIDENTIFIER",
+  "JSON",
+  "JSONB",
+  "VARBINARY",
+  "BINARY",
+  "BYTEA",
+  "SERIAL",
+  "BIGSERIAL",
+  "SMALLSERIAL",
+  "XML",
+]);
+
 function isTableConstraintItem(item: string): boolean {
-  return /^(?:CONSTRAINT\b|PRIMARY\s+KEY\b|FOREIGN\s+KEY\b|UNIQUE\b|CHECK\b|INDEX\b|KEY\b|EXCLUDE\b|PERIOD\s+FOR\b)/i.test(
-    item.trim()
+  const trimmed = item.trim();
+  if (/^(?:CONSTRAINT\b|PRIMARY\s+KEY\b|FOREIGN\s+KEY\b|PERIOD\s+FOR\b)/i.test(trimmed)) {
+    return true;
+  }
+  if (/^EXCLUDE\s+(?:USING\b|\()/i.test(trimmed)) {
+    return true;
+  }
+  if (/^CHECK\s*\(/i.test(trimmed)) {
+    return true;
+  }
+  if (/^UNIQUE\s*(?:\(|NULLS\b|(?:KEY|INDEX)\b)/i.test(trimmed)) {
+    return true;
+  }
+  const namedUnique = /^UNIQUE\s+([A-Za-z0-9_`"\[\]]+)\s*\(/i.exec(trimmed);
+  if (namedUnique) {
+    const token = unquoteSqlIdentifier(namedUnique[1]).toUpperCase();
+    return !SQL_TYPE_KEYWORDS_AFTER_KEYWORD_COL.has(token);
+  }
+  if (/^(?:(?:FULLTEXT|SPATIAL)\s+)?(?:KEY|INDEX)\s*\(/i.test(trimmed)) {
+    return true;
+  }
+  const namedIndex = /^(?:(?:FULLTEXT|SPATIAL)\s+)?(?:KEY|INDEX)\s+([A-Za-z0-9_`"\[\]]+)\s*\(/i.exec(
+    trimmed
   );
+  if (namedIndex) {
+    const token = unquoteSqlIdentifier(namedIndex[1]).toUpperCase();
+    return !SQL_TYPE_KEYWORDS_AFTER_KEYWORD_COL.has(token);
+  }
+  return false;
 }
 
 function extractPrimaryKeyColumnsFromConstraint(item: string): string[] {
-  const match = item.match(/\bPRIMARY\s+KEY(?:\s+(?:CLUSTERED|NONCLUSTERED))?\s*\(([^)]+)\)/i);
+  const match = /\bPRIMARY\s+KEY(?:\s+(?:CLUSTERED|NONCLUSTERED))?\s*\(/i.exec(item);
   if (!match) return [];
-  return match[1]
-    .split(",")
+  const openParenIdx = match.index + match[0].length - 1;
+  const closeParenIdx = findMatchingParenIndex(item, openParenIdx);
+  if (closeParenIdx === -1) return [];
+  const inside = item.slice(openParenIdx + 1, closeParenIdx);
+  return splitTopLevelSqlItems(inside)
     .map((col) =>
       unquoteSqlIdentifier(
         col.trim().replace(/\s+(?:ASC|DESC)\s*$/i, "")
@@ -1344,12 +1909,19 @@ function readLeadingSqlIdentifier(text: string): {
   const first = trimmed[0];
   if (first === "[" || first === '"' || first === "`") {
     const closeChar = first === "[" ? "]" : first;
-    const endIdx = trimmed.indexOf(closeChar, 1);
-    if (endIdx !== -1) {
-      return {
-        identifier: trimmed.slice(1, endIdx).trim(),
-        rest: trimmed.slice(endIdx + 1).trim(),
-      };
+    let idx = 1;
+    while (idx < trimmed.length) {
+      if (trimmed[idx] === closeChar) {
+        if (trimmed[idx + 1] === closeChar) {
+          idx += 2;
+          continue;
+        }
+        return {
+          identifier: unquoteSqlIdentifier(trimmed.slice(0, idx + 1)),
+          rest: trimmed.slice(idx + 1).trim(),
+        };
+      }
+      idx++;
     }
   }
 
@@ -1413,6 +1985,15 @@ function parseSqlTypeFromRest(rest: string): {
     }
   }
 
+  // Handle trailing WITH TIME ZONE / WITHOUT TIME ZONE after precision (e.g. TIMESTAMP(6) WITH TIME ZONE)
+  const tzMatch = afterBase.match(/^(WITH(?:OUT)?\s+TIME\s+ZONE)\b([\s\S]*)$/i);
+  if (tzMatch) {
+    const tzNormalized = tzMatch[1].replace(/\s+/g, " ").toUpperCase();
+    baseType = `${baseType} ${tzNormalized}`;
+    rawType = `${rawType} ${tzNormalized}`;
+    afterBase = tzMatch[2].trim();
+  }
+
   // Handle Postgres array suffix []
   if (afterBase.startsWith("[]")) {
     rawType += "[]";
@@ -1423,6 +2004,31 @@ function parseSqlTypeFromRest(rest: string): {
   return { rawType, baseType, typeArgs, modifiers: afterBase };
 }
 
+function stripParenthesizedClauses(text: string): string {
+  let result = "";
+  let depth = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "(") {
+      if (depth === 0) {
+        result += "()";
+      }
+      depth++;
+      continue;
+    }
+    if (ch === ")") {
+      if (depth > 0) {
+        depth--;
+      }
+      continue;
+    }
+    if (depth === 0) {
+      result += ch;
+    }
+  }
+  return result;
+}
+
 function parseSqlColumnItem(item: string): ParsedSqlColumn | null {
   const { identifier, rest } = readLeadingSqlIdentifier(item);
   if (!identifier || !rest) return null;
@@ -1430,7 +2036,9 @@ function parseSqlColumnItem(item: string): ParsedSqlColumn | null {
   const { rawType, baseType, typeArgs, modifiers } = parseSqlTypeFromRest(rest);
   if (!baseType) return null;
 
-  const modifiersOutsideStrings = modifiers.replace(/'(?:''|[^'])*'/g, "''");
+  const modifiersOutsideStrings = stripParenthesizedClauses(
+    modifiers.replace(/'(?:''|[^'])*'/g, "''")
+  );
   const isPrimaryKey = /\bPRIMARY\s+KEY\b/i.test(modifiersOutsideStrings);
   const isIdentity =
     /\bIDENTITY\b/i.test(modifiersOutsideStrings) ||
@@ -1492,7 +2100,11 @@ function mapSqlColumnToField(
   } else if (base === "DATE") {
     inferredKind = "datetime";
     isDateOnly = true;
-  } else if (base === "DATETIMEOFFSET") {
+  } else if (
+    base === "DATETIMEOFFSET" ||
+    base === "TIMESTAMPTZ" ||
+    base === "TIMESTAMP WITH TIME ZONE"
+  ) {
     inferredKind = "datetime";
     hasTimezoneOffset = true;
   } else if (
@@ -1500,8 +2112,6 @@ function mapSqlColumnToField(
     base === "DATETIME2" ||
     base === "SMALLDATETIME" ||
     base === "TIMESTAMP" ||
-    base === "TIMESTAMPTZ" ||
-    base === "TIMESTAMP WITH TIME ZONE" ||
     base === "TIMESTAMP WITHOUT TIME ZONE"
   ) {
     inferredKind = "datetime";
@@ -1509,11 +2119,7 @@ function mapSqlColumnToField(
     base === "DECIMAL" ||
     base === "NUMERIC" ||
     base === "MONEY" ||
-    base === "SMALLMONEY" ||
-    base === "FLOAT" ||
-    base === "REAL" ||
-    base === "DOUBLE" ||
-    base === "DOUBLE PRECISION"
+    base === "SMALLMONEY"
   ) {
     inferredKind = "decimal";
     if (col.typeArgs.length >= 1) {
@@ -1527,6 +2133,15 @@ function mapSqlColumnToField(
     if (precision !== undefined && scale === undefined) {
       scale = 0;
     }
+  } else if (
+    base === "FLOAT" ||
+    base === "REAL" ||
+    base === "DOUBLE" ||
+    base === "DOUBLE PRECISION"
+  ) {
+    inferredKind = "decimal";
+    explicitPostgresType = base === "REAL" ? "REAL" : "DOUBLE PRECISION";
+    explicitSqlServerType = base === "REAL" ? "REAL" : "FLOAT";
   } else if (base === "BIGINT" || base === "INT8" || base === "BIGSERIAL") {
     inferredKind = "long";
   } else if (
@@ -1616,15 +2231,18 @@ function parseSqlDdlInput(
   maxStringLengthDefault: number
 ): { rootEntity: EntityModel; detectedDdlDialect: ConcreteDialect } {
   const cleanedSql = stripSqlComments(rawSource);
-  const createRegex =
-    /\bCREATE\s+(?:TEMP(?:ORARY)?\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([^\s(]+(?:\s*\.\s*[^\s(]+)*)\s*\(/gi;
+  const identSeg = String.raw`(?:\[(?:[^\]]|\]\])+\]|"(?:[^"]|"")+"|` + "`(?:[^`]|``)+`" + String.raw`|[A-Za-z0-9_@#$]+)`;
+  const createRegex = new RegExp(
+    `\\bCREATE\\s+(?:TEMP(?:ORARY)?\\s+)?TABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?(${identSeg}(?:\\s*\\.\\s*${identSeg})*)\\s*\\(`,
+    "gi"
+  );
 
   const match = createRegex.exec(cleanedSql);
   if (!match) {
     throw new Error("Could not find a valid CREATE TABLE statement in SQL DDL.");
   }
 
-  const rawTableHeader = match[1].replace(/\s+/g, "");
+  const rawTableHeader = match[1].trim();
   const { schemaName, tableName } = splitQualifiedTableName(rawTableHeader);
 
   const openParenIdx = match.index + match[0].length - 1;
@@ -1652,17 +2270,35 @@ function parseSqlDdlInput(
     }
   }
 
-  // Also inspect trailing ALTER TABLE ... ADD CONSTRAINT ... PRIMARY KEY (...)
+  // Also inspect trailing ALTER TABLE ... ADD CONSTRAINT ... PRIMARY KEY (...) per statement/batch
   const trailingSql = cleanedSql.slice(closeParenIdx + 1);
-  const alterPkRegex =
-    /\bALTER\s+TABLE\b[\s\S]*?\bADD\b[\s\S]*?\bPRIMARY\s+KEY(?:\s+(?:CLUSTERED|NONCLUSTERED))?\s*\(([^)]+)\)/gi;
-  let alterMatch: RegExpExecArray | null;
-  while ((alterMatch = alterPkRegex.exec(trailingSql)) !== null) {
-    for (const col of alterMatch[1].split(",")) {
-      const cleanCol = unquoteSqlIdentifier(
-        col.trim().replace(/\s+(?:ASC|DESC)\s*$/i, "")
-      ).toLowerCase();
-      if (cleanCol) pkCols.add(cleanCol);
+  const alterTableRegex = new RegExp(
+    `\\bALTER\\s+TABLE\\s+(?:ONLY\\s+)?(${identSeg}(?:\\s*\\.\\s*${identSeg})*)\\s+(?:WITH\\s+(?:NO)?CHECK\\s+)?ADD\\b`,
+    "gi"
+  );
+  for (const stmt of splitSqlStatements(trailingSql)) {
+    alterTableRegex.lastIndex = 0;
+    let alterMatch: RegExpExecArray | null;
+    while ((alterMatch = alterTableRegex.exec(stmt)) !== null) {
+      const startIdx = alterMatch.index + alterMatch[0].length;
+      const tail = stmt.slice(startIdx);
+      const nextTableBoundary = /\b(?:ALTER|CREATE(?:\s+TEMP(?:ORARY)?)?)\s+TABLE\b/i.exec(tail);
+      const afterAdd = nextTableBoundary ? tail.slice(0, nextTableBoundary.index) : tail;
+
+      const alterTarget = splitQualifiedTableName(alterMatch[1].trim());
+      if (alterTarget.tableName.toLowerCase() !== tableName.toLowerCase()) {
+        continue;
+      }
+      if (
+        schemaName &&
+        alterTarget.schemaName &&
+        alterTarget.schemaName.toLowerCase() !== schemaName.toLowerCase()
+      ) {
+        continue;
+      }
+      for (const cleanCol of extractPrimaryKeyColumnsFromConstraint(afterAdd)) {
+        pkCols.add(cleanCol);
+      }
     }
   }
 
@@ -1708,18 +2344,89 @@ function parseSqlDdlInput(
   };
 }
 
-function renderSingleCSharpRecord(entity: EntityModel): string {
+function formatQualifiedCSharpElementType(
+  elem: ElementTypeInfo,
+  csharpNamespace: string
+): string {
+  const nullSuffix = elem.nullable ? "?" : "";
+  if (elem.childEntityName) {
+    return `global::${csharpNamespace}.Domain.${elem.childEntityName}${nullSuffix}`;
+  }
+  if (elem.nestedElement) {
+    return `global::System.Collections.Generic.List<${formatQualifiedCSharpElementType(elem.nestedElement, csharpNamespace)}>${nullSuffix}`;
+  }
+  if (elem.kind === "guid") {
+    return `global::System.Guid${nullSuffix}`;
+  }
+  if (elem.kind === "datetime") {
+    return `${elem.hasTimezoneOffset ? "global::System.DateTimeOffset" : "global::System.DateTime"}${nullSuffix}`;
+  }
+  if (elem.kind === "object") {
+    if (elem.csharpType.startsWith("Dictionary<")) {
+      return `global::System.Collections.Generic.Dictionary<string, object?>${nullSuffix}`;
+    }
+    return elem.csharpType;
+  }
+  return elem.csharpType;
+}
+
+function formatQualifiedCSharpFieldBaseType(
+  field: InternalField,
+  csharpNamespace: string
+): string {
+  switch (field.inferredKind) {
+    case "guid":
+      return "global::System.Guid";
+    case "datetime":
+      return field.hasTimezoneOffset
+        ? "global::System.DateTimeOffset"
+        : "global::System.DateTime";
+    case "object":
+      if (field.childEntityName) {
+        return `global::${csharpNamespace}.Domain.${field.childEntityName}`;
+      }
+      if (field.customTsBaseType) {
+        return "object";
+      }
+      return "global::System.Collections.Generic.Dictionary<string, object?>";
+    case "array":
+      if (field.elementTypeInfo) {
+        return `global::System.Collections.Generic.List<${formatQualifiedCSharpElementType(field.elementTypeInfo, csharpNamespace)}>`;
+      }
+      return "global::System.Collections.Generic.List<object>";
+    default:
+      return field.csharpBaseType;
+  }
+}
+
+function formatQualifiedCSharpFieldType(
+  field: InternalField,
+  csharpNamespace: string
+): string {
+  const baseType = formatQualifiedCSharpFieldBaseType(field, csharpNamespace);
+  return field.nullable ? `${baseType}?` : baseType;
+}
+
+function renderSingleCSharpRecord(
+  entity: EntityModel,
+  csharpNamespace: string,
+  useQualifiedJsonAttr: boolean
+): string {
   if (entity.fields.length === 0) {
     return `public sealed record ${entity.entityName};`;
   }
 
+  const jsonAttrName = useQualifiedJsonAttr
+    ? "global::System.Text.Json.Serialization.JsonPropertyName"
+    : "JsonPropertyName";
   const lines: string[] = [`public sealed record ${entity.entityName}`, "{"];
 
   entity.fields.forEach((field, index) => {
     const requiredPrefix = field.nullable ? "" : "required ";
-    lines.push(`    [JsonPropertyName(${JSON.stringify(field.wireName)})]`);
+    const qualifiedType = formatQualifiedCSharpFieldType(field, csharpNamespace);
+    lines.push(`    [${jsonAttrName}(${JSON.stringify(field.wireName)})]`);
     lines.push(
-      `    public ${requiredPrefix}${field.csharpType} ${field.pascalName} { get; init; }`
+      `    public ${requiredPrefix}${qualifiedType} ${field.pascalName} { get; init; }`
     );
     if (index < entity.fields.length - 1) {
       lines.push("");
@@ -1735,6 +2442,13 @@ function generateCSharpRecords(
   childEntities: EntityModel[],
   csharpNamespace: string
 ): string {
+  const allEntityNames = new Set([
+    rootEntity.entityName,
+    ...childEntities.map((c) => c.entityName),
+  ]);
+  const useQualifiedJsonAttr =
+    allEntityNames.has("JsonPropertyName") ||
+    allEntityNames.has("JsonPropertyNameAttribute");
   const lines: string[] = [
     "#nullable enable",
     "using System;",
@@ -1743,12 +2457,14 @@ function generateCSharpRecords(
     "",
     `namespace ${csharpNamespace}.Domain;`,
     "",
-    renderSingleCSharpRecord(rootEntity),
+    renderSingleCSharpRecord(rootEntity, csharpNamespace, useQualifiedJsonAttr),
   ];
 
   for (const child of childEntities) {
     lines.push("");
-    lines.push(renderSingleCSharpRecord(child));
+    lines.push(
+      renderSingleCSharpRecord(child, csharpNamespace, useQualifiedJsonAttr)
+    );
   }
 
   return lines.join("\n");
@@ -1777,27 +2493,48 @@ function getCSharpDbType(field: InternalField): string {
   }
 }
 
-function getPrimaryKeyField(entity: EntityModel): InternalField | null {
-  return (
-    entity.fields.find((f) => f.isPrimaryKey) ??
-    entity.fields.find((f) => f.inferredKind !== "object" && f.inferredKind !== "array") ??
-    null
-  );
+function getPrimaryKeyFields(entity: EntityModel): InternalField[] {
+  return entity.fields.filter((f) => f.isPrimaryKey);
+}
+
+function escapeCSharpStringContent(value: string): string {
+  return value
+    .replace(/\\/g, "\\\\")
+    .replace(/"/g, '\\"')
+    .replace(/\r/g, "\\r")
+    .replace(/\n/g, "\\n")
+    .replace(/\t/g, "\\t");
+}
+
+function escapeCSharpInterpolatedContent(value: string): string {
+  return escapeCSharpStringContent(value)
+    .replace(/\{/g, "{{")
+    .replace(/\}/g, "}}");
+}
+
+function escapeTSqlStringLiteral(value: string): string {
+  return value.replace(/'/g, "''");
 }
 
 function formatSqlIdentifier(name: string, dialect: ConcreteDialect): string {
-  return dialect === "sqlserver" ? `[${name}]` : `"${name}"`;
+  if (dialect === "sqlserver") {
+    return `[${name.replace(/\]/g, "]]")}]`;
+  }
+  return `"${name.replace(/"/g, '""')}"`;
 }
 
 function formatTableTarget(entity: EntityModel, dialect: ConcreteDialect): string {
   if (dialect === "sqlserver") {
-    const schema = entity.schemaName || "dbo";
-    return `[${schema}].[${entity.tableName}]`;
+    const schema = formatSqlIdentifier(entity.schemaName || "dbo", "sqlserver");
+    const table = formatSqlIdentifier(entity.tableName, "sqlserver");
+    return `${schema}.${table}`;
   }
   if (entity.schemaName && entity.schemaName.toLowerCase() !== "dbo") {
-    return `"${entity.schemaName}"."${entity.tableName}"`;
+    const schema = formatSqlIdentifier(entity.schemaName, "postgres");
+    const table = formatSqlIdentifier(entity.tableName, "postgres");
+    return `${schema}.${table}`;
   }
-  return `"${entity.tableName}"`;
+  return formatSqlIdentifier(entity.tableName, "postgres");
 }
 
 function buildDapperParamValueExpr(field: InternalField, entityVar = "entity"): string {
@@ -1823,25 +2560,108 @@ function buildDapperSqlValueExpr(
   return paramName;
 }
 
+function allocateRepoParamName(
+  rawBase: string,
+  usedParamNames: Set<string>,
+  fallback: string
+): string {
+  let candidate = rawBase || fallback;
+  if (RESERVED_REPO_PARAM_NAMES.has(candidate)) {
+    candidate = `${candidate}Key`;
+  }
+  let unique = candidate;
+  let suffix = 2;
+  while (usedParamNames.has(unique) || RESERVED_REPO_PARAM_NAMES.has(unique)) {
+    unique = `${candidate}${suffix}`;
+    suffix++;
+  }
+  usedParamNames.add(unique);
+  return CSHARP_RESERVED_KEYWORDS.has(unique) ? `@${unique}` : unique;
+}
+
+function formatCSharpRawStringConst(
+  constName: string,
+  bodyLines: string[]
+): string[] {
+  const joined = bodyLines.join("\n");
+  let maxQuotes = 0;
+  for (const match of joined.matchAll(/"+/g)) {
+    if (match[0].length > maxQuotes) {
+      maxQuotes = match[0].length;
+    }
+  }
+  const delimiter = '"'.repeat(Math.max(3, maxQuotes + 1));
+  return [
+    `    private const string ${constName} = ${delimiter}`,
+    ...bodyLines.map((line) => `        ${line}`),
+    `        ${delimiter};`,
+  ];
+}
+
 function generateDapperRepository(
   rootEntity: EntityModel,
   csharpNamespace: string,
   dialect: ConcreteDialect
 ): string {
   const entityName = rootEntity.entityName;
+  const qualifiedEntity = `global::${csharpNamespace}.Domain.${entityName}`;
   const repoInterface = `I${entityName}Repository`;
   const repoClass = `${entityName}Repository`;
   const tableTarget = formatTableTarget(rootEntity, dialect);
-  const pkField = getPrimaryKeyField(rootEntity);
-  const pkParamType = pkField ? pkField.csharpBaseType : "Guid";
-  const pkColSql = pkField
-    ? formatSqlIdentifier(pkField.sqlColumnName, dialect)
-    : formatSqlIdentifier("id", dialect);
-  const pkDbType = pkField ? getCSharpDbType(pkField) : "DbType.Guid";
-  const pkSizeArg =
-    pkField?.inferredKind === "string" && pkField.maxLength
-      ? `, size: ${pkField.maxLength}`
-      : "";
+  const pkFields = getPrimaryKeyFields(rootEntity);
+  const syntheticIdCol = formatSqlIdentifier("id", dialect);
+  const usedPkParamNames = new Set<string>();
+
+  const pkSpecs =
+    pkFields.length > 0
+      ? pkFields.map((f, idx) => {
+          const baseRaw = pkFields.length === 1 ? "id" : f.camelName;
+          const paramName = allocateRepoParamName(
+            baseRaw,
+            usedPkParamNames,
+            `key${idx + 1}`
+          );
+          const sqlParamName = pkFields.length === 1 ? "Id" : f.pascalName;
+          return {
+            field: f,
+            colSql: formatSqlIdentifier(f.sqlColumnName, dialect),
+            csharpType: formatQualifiedCSharpFieldBaseType(f, csharpNamespace),
+            paramName,
+            sqlParamName,
+            dbType: getCSharpDbType(f),
+            sizeArg:
+              f.inferredKind === "string" && f.maxLength
+                ? `, size: ${f.maxLength}`
+                : "",
+          };
+        })
+      : [
+          {
+            field: null,
+            colSql: syntheticIdCol,
+            csharpType: "global::System.Guid",
+            paramName: "id",
+            sqlParamName: "Id",
+            dbType: "DbType.Guid",
+            sizeArg: "",
+          },
+        ];
+
+  const keyMethodParams = pkSpecs
+    .map((p) => `${p.csharpType} ${p.paramName}`)
+    .join(", ");
+  const keyWhereSql = pkSpecs
+    .map((p) => `${p.colSql} = @${p.sqlParamName}`)
+    .join(" AND ");
+  const entityKeyWhereSql =
+    pkFields.length > 0
+      ? pkFields
+          .map(
+            (f) =>
+              `${formatSqlIdentifier(f.sqlColumnName, dialect)} = @${f.pascalName}`
+          )
+          .join(" AND ")
+      : `${syntheticIdCol} = @Id`;
 
   const fields = rootEntity.fields;
   const hasJsonColumns = fields.some(
@@ -1854,15 +2674,15 @@ function generateDapperRepository(
           .map((f) => {
             const colId = formatSqlIdentifier(f.sqlColumnName, dialect);
             if (f.inferredKind === "object" || f.inferredKind === "array") {
-              const jsonAlias = `${f.pascalName}Json`;
+              const jsonAlias = formatSqlIdentifier(`${f.pascalName}Json`, dialect);
               return dialect === "postgres"
                 ? `${colId}::text AS ${jsonAlias}`
                 : `${colId} AS ${jsonAlias}`;
             }
-            return `${colId} AS ${f.pascalName}`;
+            return `${colId} AS ${formatSqlIdentifier(f.pascalName, dialect)}`;
           })
           .join(", ")
-      : `${pkColSql} AS Id`;
+      : `${syntheticIdCol} AS ${formatSqlIdentifier("Id", dialect)}`;
 
   const insertableFields = fields.filter((f) => !f.isIdentity);
   const effectiveInsertFields =
@@ -1891,70 +2711,95 @@ function generateDapperRepository(
             return `${colId} = ${valExpr}`;
           })
           .join(", ")
-      : `${pkColSql} = ${pkColSql}`;
+      : pkFields.length > 0
+        ? `${formatSqlIdentifier(pkFields[0].sqlColumnName, dialect)} = ${formatSqlIdentifier(pkFields[0].sqlColumnName, dialect)}`
+        : `${syntheticIdCol} = ${syntheticIdCol}`;
+
+  const orderBySql =
+    pkFields.length > 0
+      ? pkFields
+          .map((f) => `${formatSqlIdentifier(f.sqlColumnName, dialect)} ASC`)
+          .join(", ")
+      : `${syntheticIdCol} ASC`;
 
   const paginationClause =
     dialect === "postgres"
-      ? `ORDER BY ${pkColSql} ASC LIMIT @PageSize OFFSET @Offset`
-      : `ORDER BY ${pkColSql} ASC OFFSET @Offset ROWS FETCH NEXT @PageSize ROWS ONLY`;
+      ? `ORDER BY ${orderBySql} LIMIT @PageSize OFFSET @Offset`
+      : `ORDER BY ${orderBySql} OFFSET @Offset ROWS FETCH NEXT @PageSize ROWS ONLY`;
 
   let upsertSqlLines: string[];
   if (dialect === "postgres") {
-    const conflictTarget = pkField
-      ? formatSqlIdentifier(pkField.sqlColumnName, dialect)
-      : formatSqlIdentifier("id", dialect);
-    const conflictAction =
-      updatableFields.length > 0
-        ? `DO UPDATE SET ${updatableFields
-            .map((f) => {
-              const colId = formatSqlIdentifier(f.sqlColumnName, dialect);
-              return `${colId} = EXCLUDED.${colId}`;
-            })
-            .join(", ")}`
-        : "DO NOTHING";
+    if (pkFields.length === 0) {
+      upsertSqlLines = formatCSharpRawStringConst("UpsertSql", [
+        `INSERT INTO ${tableTarget} (${insertColsSql})`,
+        `VALUES (${insertValsSql})`,
+        "ON CONFLICT DO NOTHING;",
+      ]);
+    } else {
+      const conflictTargets = pkFields
+        .map((f) => formatSqlIdentifier(f.sqlColumnName, dialect))
+        .join(", ");
+      const conflictAction =
+        updatableFields.length > 0
+          ? `DO UPDATE SET ${updatableFields
+              .map((f) => {
+                const colId = formatSqlIdentifier(f.sqlColumnName, dialect);
+                return `${colId} = EXCLUDED.${colId}`;
+              })
+              .join(", ")}`
+          : "DO NOTHING";
 
-    upsertSqlLines = [
-      `    private const string UpsertSql = """`,
-      `        INSERT INTO ${tableTarget} (${insertColsSql})`,
-      `        VALUES (${insertValsSql})`,
-      `        ON CONFLICT (${conflictTarget}) ${conflictAction};`,
-      `        """;`,
-    ];
+      upsertSqlLines = formatCSharpRawStringConst("UpsertSql", [
+        `INSERT INTO ${tableTarget} (${insertColsSql})`,
+        `VALUES (${insertValsSql})`,
+        `ON CONFLICT (${conflictTargets}) ${conflictAction};`,
+      ]);
+    }
   } else {
-    const pkSourceExpr = pkField
-      ? `@${pkField.pascalName} AS ${pkColSql}`
-      : `@Id AS ${pkColSql}`;
-    const mergeUsingCols =
-      fields.length > 0
-        ? fields
-            .map(
-              (f) =>
-                `@${f.pascalName} AS ${formatSqlIdentifier(f.sqlColumnName, dialect)}`
-            )
-            .join(", ")
-        : pkSourceExpr;
-    const mergeMatchSet =
-      updatableFields.length > 0
-        ? `WHEN MATCHED THEN UPDATE SET ${updatableFields
-            .map((f) => {
-              const colId = formatSqlIdentifier(f.sqlColumnName, dialect);
-              return `target.${colId} = source.${colId}`;
-            })
-            .join(", ")}`
-        : "";
-    const mergeInsertVals = effectiveInsertFields
-      .map((f) => `source.${formatSqlIdentifier(f.sqlColumnName, dialect)}`)
-      .join(", ");
+    if (pkFields.length === 0) {
+      upsertSqlLines = formatCSharpRawStringConst("UpsertSql", [
+        `INSERT INTO ${tableTarget} (${insertColsSql})`,
+        `VALUES (${insertValsSql});`,
+      ]);
+    } else {
+      const mergeUsingCols =
+        fields.length > 0
+          ? fields
+              .map(
+                (f) =>
+                  `@${f.pascalName} AS ${formatSqlIdentifier(f.sqlColumnName, dialect)}`
+              )
+              .join(", ")
+          : pkSpecs
+              .map((p) => `@${p.sqlParamName} AS ${p.colSql}`)
+              .join(", ");
+      const mergeOnClause = pkFields
+        .map((f) => {
+          const colId = formatSqlIdentifier(f.sqlColumnName, dialect);
+          return `target.${colId} = source.${colId}`;
+        })
+        .join(" AND ");
+      const mergeMatchSet =
+        updatableFields.length > 0
+          ? `WHEN MATCHED THEN UPDATE SET ${updatableFields
+              .map((f) => {
+                const colId = formatSqlIdentifier(f.sqlColumnName, dialect);
+                return `target.${colId} = source.${colId}`;
+              })
+              .join(", ")}`
+          : "";
+      const mergeInsertVals = effectiveInsertFields
+        .map((f) => `source.${formatSqlIdentifier(f.sqlColumnName, dialect)}`)
+        .join(", ");
 
-    upsertSqlLines = [
-      `    private const string UpsertSql = """`,
-      `        MERGE INTO ${tableTarget} AS target`,
-      `        USING (SELECT ${mergeUsingCols}) AS source`,
-      `        ON target.${pkColSql} = source.${pkColSql}`,
-      ...(mergeMatchSet ? [`        ${mergeMatchSet}`] : []),
-      `        WHEN NOT MATCHED THEN INSERT (${insertColsSql}) VALUES (${mergeInsertVals});`,
-      `        """;`,
-    ];
+      upsertSqlLines = formatCSharpRawStringConst("UpsertSql", [
+        `MERGE INTO ${tableTarget} AS target`,
+        `USING (SELECT ${mergeUsingCols}) AS source`,
+        `ON ${mergeOnClause}`,
+        ...(mergeMatchSet ? [mergeMatchSet] : []),
+        `WHEN NOT MATCHED THEN INSERT (${insertColsSql}) VALUES (${mergeInsertVals});`,
+      ]);
+    }
   }
 
   const lines: string[] = [
@@ -1967,17 +2812,17 @@ function generateDapperRepository(
     "using System.Threading;",
     "using System.Threading.Tasks;",
     "using Dapper;",
-    `using ${csharpNamespace}.Domain;`,
     "",
     `namespace ${csharpNamespace}.Data;`,
     "",
     `public interface ${repoInterface}`,
     "{",
-    `    Task<${entityName}?> GetByIdAsync(${pkParamType} id, CancellationToken cancellationToken = default);`,
-    `    Task<IReadOnlyList<${entityName}>> ListPagedAsync(int page = 1, int pageSize = 50, CancellationToken cancellationToken = default);`,
-    `    Task<int> InsertAsync(${entityName} entity, CancellationToken cancellationToken = default);`,
-    `    Task<int> UpdateAsync(${entityName} entity, CancellationToken cancellationToken = default);`,
-    `    Task<int> UpsertAsync(${entityName} entity, CancellationToken cancellationToken = default);`,
+    `    global::System.Threading.Tasks.Task<${qualifiedEntity}?> GetByIdAsync(${keyMethodParams}, IDbTransaction? transaction = null, CancellationToken cancellationToken = default);`,
+    `    global::System.Threading.Tasks.Task<global::System.Collections.Generic.IReadOnlyList<${qualifiedEntity}>> ListPagedAsync(int page = 1, int pageSize = 50, IDbTransaction? transaction = null, CancellationToken cancellationToken = default);`,
+    `    global::System.Threading.Tasks.Task<int> InsertAsync(${qualifiedEntity} entity, IDbTransaction? transaction = null, CancellationToken cancellationToken = default);`,
+    `    global::System.Threading.Tasks.Task<int> UpdateAsync(${qualifiedEntity} entity, IDbTransaction? transaction = null, CancellationToken cancellationToken = default);`,
+    `    global::System.Threading.Tasks.Task<int> UpsertAsync(${qualifiedEntity} entity, IDbTransaction? transaction = null, CancellationToken cancellationToken = default);`,
+    `    global::System.Threading.Tasks.Task<int> DeleteAsync(${keyMethodParams}, IDbTransaction? transaction = null, CancellationToken cancellationToken = default);`,
     "}",
     "",
     `public sealed class ${repoClass} : ${repoInterface}`,
@@ -1989,37 +2834,47 @@ function generateDapperRepository(
         ]
       : []),
     "",
-    `    private const string GetByIdSql = """`,
-    `        SELECT ${selectColumns}`,
-    `        FROM ${tableTarget}`,
-    `        WHERE ${pkColSql} = @Id;`,
-    `        """;`,
+    ...formatCSharpRawStringConst("GetByIdSql", [
+      `SELECT ${selectColumns}`,
+      `FROM ${tableTarget}`,
+      `WHERE ${keyWhereSql};`,
+    ]),
     "",
-    `    private const string ListPagedSql = """`,
-    `        SELECT ${selectColumns}`,
-    `        FROM ${tableTarget}`,
-    `        ${paginationClause};`,
-    `        """;`,
+    ...formatCSharpRawStringConst("ListPagedSql", [
+      `SELECT ${selectColumns}`,
+      `FROM ${tableTarget}`,
+      `${paginationClause};`,
+    ]),
+    "",
+    ...formatCSharpRawStringConst("DeleteSql", [
+      `DELETE FROM ${tableTarget}`,
+      `WHERE ${keyWhereSql};`,
+    ]),
     "",
   ];
 
   if (effectiveInsertFields.length > 0) {
     lines.push(
-      `    private const string InsertSql = """`,
-      `        INSERT INTO ${tableTarget} (${insertColsSql})`,
-      `        VALUES (${insertValsSql});`,
-      `        """;`,
+      ...formatCSharpRawStringConst("InsertSql", [
+        `INSERT INTO ${tableTarget} (${insertColsSql})`,
+        `VALUES (${insertValsSql});`,
+      ]),
+      ""
+    );
+  }
+
+  if (pkFields.length > 0) {
+    lines.push(
+      ...formatCSharpRawStringConst("UpdateSql", [
+        `UPDATE ${tableTarget}`,
+        `SET ${updateSetSql}`,
+        `WHERE ${entityKeyWhereSql};`,
+      ]),
       ""
     );
   }
 
   lines.push(
-    `    private const string UpdateSql = """`,
-    `        UPDATE ${tableTarget}`,
-    `        SET ${updateSetSql}`,
-    `        WHERE ${pkColSql} = ${pkField ? `@${pkField.pascalName}` : "@Id"};`,
-    `        """;`,
-    "",
     ...upsertSqlLines,
     "",
     `    public ${repoClass}(IDbConnection connection)`,
@@ -2027,73 +2882,98 @@ function generateDapperRepository(
     "        _connection = connection ?? throw new ArgumentNullException(nameof(connection));",
     "    }",
     "",
-    `    public async Task<${entityName}?> GetByIdAsync(${pkParamType} id, CancellationToken cancellationToken = default)`,
+    `    public async global::System.Threading.Tasks.Task<${qualifiedEntity}?> GetByIdAsync(${keyMethodParams}, IDbTransaction? transaction = null, CancellationToken cancellationToken = default)`,
     "    {",
     "        var parameters = new DynamicParameters();",
-    `        parameters.Add("@Id", id, ${pkDbType}${pkSizeArg});`,
-    "        var command = new CommandDefinition(GetByIdSql, parameters, cancellationToken: cancellationToken);",
+    ...pkSpecs.map(
+      (p) =>
+        `        parameters.Add("@${p.sqlParamName}", ${p.paramName}, ${p.dbType}${p.sizeArg});`
+    ),
+    "        var command = new CommandDefinition(GetByIdSql, parameters, transaction: transaction, cancellationToken: cancellationToken);",
     ...(hasJsonColumns
       ? [
-          `        var row = await _connection.QueryFirstOrDefaultAsync<DbRow>(command).ConfigureAwait(false);`,
+          `        var row = await _connection.QueryFirstOrDefaultAsync<__PolyglotDbRow>(command).ConfigureAwait(false);`,
           `        return row is null ? null : MapRow(row);`,
         ]
       : [
-          `        return await _connection.QueryFirstOrDefaultAsync<${entityName}>(command).ConfigureAwait(false);`,
+          `        return await _connection.QueryFirstOrDefaultAsync<${qualifiedEntity}>(command).ConfigureAwait(false);`,
         ]),
     "    }",
     "",
-    `    public async Task<IReadOnlyList<${entityName}>> ListPagedAsync(int page = 1, int pageSize = 50, CancellationToken cancellationToken = default)`,
+    `    public async global::System.Threading.Tasks.Task<global::System.Collections.Generic.IReadOnlyList<${qualifiedEntity}>> ListPagedAsync(int page = 1, int pageSize = 50, IDbTransaction? transaction = null, CancellationToken cancellationToken = default)`,
     "    {",
     "        var safePage = Math.Max(1, page);",
     "        var safePageSize = Math.Clamp(pageSize, 1, 200);",
-    "        var offset = (safePage - 1) * safePageSize;",
+    "        var offset = (long)(safePage - 1) * safePageSize;",
     "        var parameters = new DynamicParameters();",
-    '        parameters.Add("@Offset", offset, DbType.Int32);',
+    '        parameters.Add("@Offset", offset, DbType.Int64);',
     '        parameters.Add("@PageSize", safePageSize, DbType.Int32);',
-    "        var command = new CommandDefinition(ListPagedSql, parameters, cancellationToken: cancellationToken);",
+    "        var command = new CommandDefinition(ListPagedSql, parameters, transaction: transaction, cancellationToken: cancellationToken);",
     ...(hasJsonColumns
       ? [
-          "        var rows = await _connection.QueryAsync<DbRow>(command).ConfigureAwait(false);",
+          "        var rows = await _connection.QueryAsync<__PolyglotDbRow>(command).ConfigureAwait(false);",
           "        return rows.Select(MapRow).ToList();",
         ]
       : [
-          `        var rows = await _connection.QueryAsync<${entityName}>(command).ConfigureAwait(false);`,
+          `        var rows = await _connection.QueryAsync<${qualifiedEntity}>(command).ConfigureAwait(false);`,
           "        return rows.AsList();",
         ]),
     "    }",
     "",
-    `    public async Task<int> InsertAsync(${entityName} entity, CancellationToken cancellationToken = default)`,
+    `    public async global::System.Threading.Tasks.Task<int> InsertAsync(${qualifiedEntity} entity, IDbTransaction? transaction = null, CancellationToken cancellationToken = default)`,
     "    {",
     "        ArgumentNullException.ThrowIfNull(entity);",
     ...(effectiveInsertFields.length > 0
       ? [
           `        var parameters = BuildParameters(entity, includeIdentity: ${insertableFields.length === 0 ? "true" : "false"});`,
-          "        var command = new CommandDefinition(InsertSql, parameters, cancellationToken: cancellationToken);",
+          "        var command = new CommandDefinition(InsertSql, parameters, transaction: transaction, cancellationToken: cancellationToken);",
           "        return await _connection.ExecuteAsync(command).ConfigureAwait(false);",
         ]
       : [
-          "        await Task.CompletedTask.ConfigureAwait(false);",
+          "        await global::System.Threading.Tasks.Task.CompletedTask.ConfigureAwait(false);",
           "        return 0;",
         ]),
     "    }",
     "",
-    `    public async Task<int> UpdateAsync(${entityName} entity, CancellationToken cancellationToken = default)`,
+    ...(pkFields.length > 0
+      ? [
+          `    public async global::System.Threading.Tasks.Task<int> UpdateAsync(${qualifiedEntity} entity, IDbTransaction? transaction = null, CancellationToken cancellationToken = default)`,
+          "    {",
+          "        ArgumentNullException.ThrowIfNull(entity);",
+          "        var parameters = BuildParameters(entity, includeIdentity: true);",
+          "        var command = new CommandDefinition(UpdateSql, parameters, transaction: transaction, cancellationToken: cancellationToken);",
+          "        return await _connection.ExecuteAsync(command).ConfigureAwait(false);",
+          "    }",
+        ]
+      : [
+          `    public global::System.Threading.Tasks.Task<int> UpdateAsync(${qualifiedEntity} entity, IDbTransaction? transaction = null, CancellationToken cancellationToken = default)`,
+          "    {",
+          "        if (entity is null)",
+          "            return global::System.Threading.Tasks.Task.FromException<int>(new global::System.ArgumentNullException(nameof(entity)));",
+          '        return global::System.Threading.Tasks.Task.FromException<int>(new global::System.NotSupportedException("UpdateAsync requires an explicit primary key field on the entity."));',
+          "    }",
+        ]),
+    "",
+    `    public async global::System.Threading.Tasks.Task<int> UpsertAsync(${qualifiedEntity} entity, IDbTransaction? transaction = null, CancellationToken cancellationToken = default)`,
     "    {",
     "        ArgumentNullException.ThrowIfNull(entity);",
     "        var parameters = BuildParameters(entity, includeIdentity: true);",
-    "        var command = new CommandDefinition(UpdateSql, parameters, cancellationToken: cancellationToken);",
+    "        var command = new CommandDefinition(UpsertSql, parameters, transaction: transaction, cancellationToken: cancellationToken);",
     "        return await _connection.ExecuteAsync(command).ConfigureAwait(false);",
     "    }",
     "",
-    `    public async Task<int> UpsertAsync(${entityName} entity, CancellationToken cancellationToken = default)`,
+    `    public async global::System.Threading.Tasks.Task<int> DeleteAsync(${keyMethodParams}, IDbTransaction? transaction = null, CancellationToken cancellationToken = default)`,
     "    {",
-    "        ArgumentNullException.ThrowIfNull(entity);",
-    "        var parameters = BuildParameters(entity, includeIdentity: true);",
-    "        var command = new CommandDefinition(UpsertSql, parameters, cancellationToken: cancellationToken);",
+    "        var parameters = new DynamicParameters();",
+    ...pkSpecs.map(
+      (p) =>
+        `        parameters.Add("@${p.sqlParamName}", ${p.paramName}, ${p.dbType}${p.sizeArg});`
+    ),
+    "        var command = new CommandDefinition(DeleteSql, parameters, transaction: transaction, cancellationToken: cancellationToken);",
     "        return await _connection.ExecuteAsync(command).ConfigureAwait(false);",
     "    }",
     "",
-    `    private static DynamicParameters BuildParameters(${entityName} entity, bool includeIdentity)`,
+    `    private static DynamicParameters BuildParameters(${qualifiedEntity} entity, bool includeIdentity)`,
     "    {",
     "        var parameters = new DynamicParameters();"
   );
@@ -2123,7 +3003,7 @@ function generateDapperRepository(
   lines.push("        return parameters;", "    }");
 
   if (hasJsonColumns) {
-    lines.push("", "    private sealed class DbRow", "    {");
+    lines.push("", "    private sealed class __PolyglotDbRow", "    {");
     for (const field of fields) {
       if (field.inferredKind === "object" || field.inferredKind === "array") {
         lines.push(`        public string? ${field.pascalName}Json { get; init; }`);
@@ -2134,25 +3014,30 @@ function generateDapperRepository(
             ? " = string.Empty;"
             : "";
         lines.push(
-          `        public ${field.csharpType} ${field.pascalName} { get; init; }${defaultSuffix}`
+          `        public ${formatQualifiedCSharpFieldType(field, csharpNamespace)} ${field.pascalName} { get; init; }${defaultSuffix}`
         );
       }
     }
-    lines.push("    }", "", `    private static ${entityName} MapRow(DbRow row)`, "    {");
-    lines.push(`        return new ${entityName}`, "        {");
+    lines.push("    }", "", `    private static ${qualifiedEntity} MapRow(__PolyglotDbRow row)`, "    {");
+    lines.push(`        return new ${qualifiedEntity}`, "        {");
     for (const field of fields) {
       if (field.inferredKind === "object" || field.inferredKind === "array") {
+        const escapedColName = escapeCSharpStringContent(field.sqlColumnName);
+        const targetType = formatQualifiedCSharpFieldBaseType(
+          field,
+          csharpNamespace
+        );
         if (field.nullable) {
           lines.push(
-            `            ${field.pascalName} = string.IsNullOrWhiteSpace(row.${field.pascalName}Json) ? null : JsonSerializer.Deserialize<${field.csharpBaseType}>(row.${field.pascalName}Json, JsonOptions),`
+            `            ${field.pascalName} = string.IsNullOrWhiteSpace(row.${field.pascalName}Json) ? null : JsonSerializer.Deserialize<${targetType}>(row.${field.pascalName}Json, JsonOptions),`
           );
         } else if (field.inferredKind === "object" && field.childEntityName) {
           lines.push(
-            `            ${field.pascalName} = string.IsNullOrWhiteSpace(row.${field.pascalName}Json) ? throw new InvalidOperationException("Column '${field.sqlColumnName}' cannot be null.") : JsonSerializer.Deserialize<${field.csharpBaseType}>(row.${field.pascalName}Json, JsonOptions) ?? throw new InvalidOperationException("Failed to deserialize column '${field.sqlColumnName}'."),`
+            `            ${field.pascalName} = string.IsNullOrWhiteSpace(row.${field.pascalName}Json) ? throw new InvalidOperationException("Column '${escapedColName}' cannot be null.") : JsonSerializer.Deserialize<${targetType}>(row.${field.pascalName}Json, JsonOptions) ?? throw new InvalidOperationException("Failed to deserialize column '${escapedColName}'."),`
           );
         } else {
           lines.push(
-            `            ${field.pascalName} = string.IsNullOrWhiteSpace(row.${field.pascalName}Json) ? new ${field.csharpBaseType}() : JsonSerializer.Deserialize<${field.csharpBaseType}>(row.${field.pascalName}Json, JsonOptions) ?? new ${field.csharpBaseType}(),`
+            `            ${field.pascalName} = string.IsNullOrWhiteSpace(row.${field.pascalName}Json) ? new ${targetType}() : JsonSerializer.Deserialize<${targetType}>(row.${field.pascalName}Json, JsonOptions) ?? new ${targetType}(),`
           );
         }
       } else {
@@ -2230,18 +3115,31 @@ function appendValidationChecks(
   childEntityNames: Set<string>,
   lines: string[]
 ): void {
-  const formatMsg = (msgBody: string, interpolated = false): string => {
+  const formatLiteralMsg = (label: string, suffix: string): string => {
     if (hasRuntimePrefix) {
-      return `$"{{prefix}}.${msgBody}"`.replace("{{prefix}}", "{prefix}");
+      const safeLabel = escapeCSharpInterpolatedContent(label);
+      return `$"{prefix}.${safeLabel}${suffix}"`;
     }
-    return interpolated ? `$"${msgBody}"` : `"${msgBody}"`;
+    return `"${escapeCSharpStringContent(label)}${suffix}"`;
+  };
+
+  const formatInterpolatedMsg = (label: string, suffixExpr: string): string => {
+    const safeLabel = escapeCSharpInterpolatedContent(label);
+    if (hasRuntimePrefix) {
+      return `$"{prefix}.${safeLabel}${suffixExpr}"`;
+    }
+    return `$"${safeLabel}${suffixExpr}"`;
   };
 
   const formatChildPrefix = (fieldName: string): string =>
-    hasRuntimePrefix ? `$"{prefix}.${fieldName}"` : `"${fieldName}"`;
+    hasRuntimePrefix
+      ? `$"{prefix}.${escapeCSharpInterpolatedContent(fieldName)}"`
+      : `"${escapeCSharpStringContent(fieldName)}"`;
 
   const formatArrayChildPrefix = (fieldName: string): string =>
-    hasRuntimePrefix ? `$"{prefix}.${fieldName}[{i}]"` : `$"${fieldName}[{i}]"`;
+    hasRuntimePrefix
+      ? `$"{prefix}.${escapeCSharpInterpolatedContent(fieldName)}[{i}]"`
+      : `$"${escapeCSharpInterpolatedContent(fieldName)}[{i}]"`;
 
   for (const field of entity.fields) {
     const label = field.originalName;
@@ -2251,7 +3149,7 @@ function appendValidationChecks(
       if (!field.nullable) {
         lines.push(`        if (string.IsNullOrWhiteSpace(${accessor}))`);
         lines.push(
-          `            errors.Add(${formatMsg(`${label} is required and cannot be empty.`)});`
+          `            errors.Add(${formatLiteralMsg(label, " is required and cannot be empty.")});`
         );
       }
       if (!field.isUnboundedText) {
@@ -2260,13 +3158,13 @@ function appendValidationChecks(
           `        if (${accessor} is not null && ${accessor}.Length > ${limitExpr})`
         );
         lines.push(
-          `            errors.Add(${formatMsg(`${label} exceeds maximum length of {${limitExpr}} characters.`, true)});`
+          `            errors.Add(${formatInterpolatedMsg(label, ` exceeds maximum length of {${limitExpr}} characters.`)});`
         );
       }
     } else if (field.inferredKind === "guid" && !field.nullable && field.isPrimaryKey) {
-      lines.push(`        if (${accessor} == Guid.Empty)`);
+      lines.push(`        if (${accessor} == global::System.Guid.Empty)`);
       lines.push(
-        `            errors.Add(${formatMsg(`${label} cannot be Guid.Empty.`)});`
+        `            errors.Add(${formatLiteralMsg(label, " cannot be Guid.Empty.")});`
       );
     } else if (
       field.inferredKind === "object" &&
@@ -2280,7 +3178,7 @@ function appendValidationChecks(
         );
       } else {
         lines.push(`        if (${accessor} is null)`);
-        lines.push(`            errors.Add(${formatMsg(`${label} is required.`)});`);
+        lines.push(`            errors.Add(${formatLiteralMsg(label, " is required.")});`);
         lines.push(`        else`);
         lines.push(
           `            Validate${field.childEntityName}(${accessor}, errors, ${formatChildPrefix(label)});`
@@ -2293,7 +3191,7 @@ function appendValidationChecks(
           lines.push(`        if (${accessor} is not null)`);
         } else {
           lines.push(`        if (${accessor} is null)`);
-          lines.push(`            errors.Add(${formatMsg(`${label} is required.`)});`);
+          lines.push(`            errors.Add(${formatLiteralMsg(label, " is required.")});`);
           lines.push(`        else`);
         }
         lines.push("        {");
@@ -2312,7 +3210,7 @@ function appendValidationChecks(
           lines.push(`        if (${accessor} is not null)`);
         } else {
           lines.push(`        if (${accessor} is null)`);
-          lines.push(`            errors.Add(${formatMsg(`${label} is required.`)});`);
+          lines.push(`            errors.Add(${formatLiteralMsg(label, " is required.")});`);
           lines.push(`        else`);
         }
         lines.push("        {");
@@ -2321,7 +3219,7 @@ function appendValidationChecks(
         lines.push(`                var item = ${accessor}[i];`);
         lines.push(`                if (item is not null && item.Length > ${limit})`);
         lines.push(
-          `                    errors.Add(${formatMsg(`${label}[{i}] exceeds maximum length of ${limit} characters.`, true)});`
+          `                    errors.Add(${formatInterpolatedMsg(label, `[{i}] exceeds maximum length of ${limit} characters.`)});`
         );
         lines.push("            }");
         lines.push("        }");
@@ -2337,6 +3235,7 @@ function generateErpSanitizer(
   maxStringLengthDefault: number
 ): string {
   const entityName = rootEntity.entityName;
+  const qualifiedRootEntity = `global::${csharpNamespace}.Domain.${entityName}`;
   const sanitizerClass = `${entityName}ErpSanitizer`;
   const allEntities = [rootEntity, ...childEntities];
   const childEntityNames = new Set(childEntities.map((c) => c.entityName));
@@ -2366,7 +3265,6 @@ function generateErpSanitizer(
     "using System.Linq;",
     "using System.Text;",
     "using System.Text.RegularExpressions;",
-    `using ${csharpNamespace}.Domain;`,
     "",
     `namespace ${csharpNamespace}.Sanitization;`,
     "",
@@ -2378,7 +3276,7 @@ function generateErpSanitizer(
     '    private static readonly Regex ControlCharsRegex = new(@"[\\x00-\\x08\\x0B\\x0C\\x0E-\\x1F\\x7F\\u200B-\\u200D\\uFEFF\\uFFFD]+", RegexOptions.Compiled);',
     '    private static readonly Regex WhitespaceRegex = new(@"\\s+", RegexOptions.Compiled);',
     "",
-    `    public static ${entityName} Sanitize(${entityName} input, bool stripDiacritics = false)`,
+    `    public static ${qualifiedRootEntity} Sanitize(${qualifiedRootEntity} input, bool stripDiacritics = false)`,
     "    {",
     "        ArgumentNullException.ThrowIfNull(input);",
   ];
@@ -2408,10 +3306,10 @@ function generateErpSanitizer(
   lines.push(
     "    }",
     "",
-    `    public static IReadOnlyList<string> Validate(${entityName} input)`,
+    `    public static global::System.Collections.Generic.IReadOnlyList<string> Validate(${qualifiedRootEntity} input)`,
     "    {",
     "        ArgumentNullException.ThrowIfNull(input);",
-    "        var errors = new List<string>();"
+    "        var errors = new global::System.Collections.Generic.List<string>();"
   );
 
   appendValidationChecks(
@@ -2428,7 +3326,7 @@ function generateErpSanitizer(
     "        return errors;",
     "    }",
     "",
-    `    public static (${entityName} Sanitized, IReadOnlyList<string> Errors) SanitizeAndValidate(${entityName} input, bool stripDiacritics = false)`,
+    `    public static (${qualifiedRootEntity} Sanitized, global::System.Collections.Generic.IReadOnlyList<string> Errors) SanitizeAndValidate(${qualifiedRootEntity} input, bool stripDiacritics = false)`,
     "    {",
     "        var sanitized = Sanitize(input, stripDiacritics);",
     "        var errors = Validate(sanitized);",
@@ -2439,8 +3337,9 @@ function generateErpSanitizer(
 
   for (const child of childEntities) {
     const childPrefix = `${child.entityName}_`;
+    const qualifiedChild = `global::${csharpNamespace}.Domain.${child.entityName}`;
     lines.push(
-      `    private static ${child.entityName} Sanitize${child.entityName}(${child.entityName} input, bool stripDiacritics)`,
+      `    private static ${qualifiedChild} Sanitize${child.entityName}(${qualifiedChild} input, bool stripDiacritics)`,
       "    {"
     );
     const childAssignments: string[] = [];
@@ -2466,7 +3365,7 @@ function generateErpSanitizer(
     lines.push("    }", "");
 
     lines.push(
-      `    private static void Validate${child.entityName}(${child.entityName} input, List<string> errors, string prefix)`,
+      `    private static void Validate${child.entityName}(${qualifiedChild} input, global::System.Collections.Generic.List<string> errors, string prefix)`,
       "    {"
     );
     appendValidationChecks(
@@ -2573,9 +3472,9 @@ function generateTypeScriptZod(
   return ['import { z } from "zod";', "", blocks.join("\n\n")].join("\n");
 }
 
-function pickIndexFields(entity: EntityModel, pkColName: string): InternalField[] {
+function pickIndexFields(entity: EntityModel, pkColNames: string[]): InternalField[] {
   const selected: InternalField[] = [];
-  const seen = new Set<string>([pkColName.toLowerCase()]);
+  const seen = new Set<string>(pkColNames.map((name) => name.toLowerCase()));
 
   const priorityKeywords = [
     "tenant_id",
@@ -2642,7 +3541,7 @@ function pickIndexFields(entity: EntityModel, pkColName: string): InternalField[
 
 function generatePostgresDdl(entity: EntityModel): string {
   const tableRef = formatTableTarget(entity, "postgres");
-  const pkField = entity.fields.find((f) => f.isPrimaryKey) ?? null;
+  const pkFields = getPrimaryKeyFields(entity);
   const colNamesLower = new Set(
     entity.fields.map((f) => f.sqlColumnName.toLowerCase())
   );
@@ -2652,9 +3551,10 @@ function generatePostgresDdl(entity: EntityModel): string {
     colNamesLower.has("updated_at") || colNamesLower.has("updatedat");
 
   const columnLines: string[] = [];
-  let effectivePkCol = pkField?.sqlColumnName ?? "id";
+  const effectivePkCols =
+    pkFields.length > 0 ? pkFields.map((f) => f.sqlColumnName) : ["id"];
 
-  if (!pkField) {
+  if (pkFields.length === 0) {
     columnLines.push(
       `    "id" UUID NOT NULL DEFAULT gen_random_uuid()`
     );
@@ -2670,7 +3570,7 @@ function generatePostgresDdl(entity: EntityModel): string {
     }
     const nullConstraint = field.nullable ? "NULL" : "NOT NULL";
     let defaultClause = "";
-    if (field.isPrimaryKey && field.inferredKind === "guid") {
+    if (pkFields.length === 1 && field.isPrimaryKey && field.inferredKind === "guid") {
       defaultClause = " DEFAULT gen_random_uuid()";
     } else if (
       (field.sqlColumnName.toLowerCase() === "created_at" ||
@@ -2691,8 +3591,11 @@ function generatePostgresDdl(entity: EntityModel): string {
   }
 
   const pkConstraintName = `pk_${toSnakeCase(entity.tableName)}`;
+  const pkColumnsSql = effectivePkCols
+    .map((col) => formatSqlIdentifier(col, "postgres"))
+    .join(", ");
   columnLines.push(
-    `    CONSTRAINT "${pkConstraintName}" PRIMARY KEY (${formatSqlIdentifier(effectivePkCol, "postgres")})`
+    `    CONSTRAINT ${formatSqlIdentifier(pkConstraintName, "postgres")} PRIMARY KEY (${pkColumnsSql})`
   );
 
   const lines: string[] = [
@@ -2702,29 +3605,29 @@ function generatePostgresDdl(entity: EntityModel): string {
     ");",
   ];
 
-  const indexFields = pickIndexFields(entity, effectivePkCol);
+  const indexFields = pickIndexFields(entity, effectivePkCols);
   const tableSlug = toSnakeCase(entity.tableName);
   for (const idxField of indexFields) {
     const colSlug = toSnakeCase(idxField.sqlColumnName);
     const colId = formatSqlIdentifier(idxField.sqlColumnName, "postgres");
     if (idxField.inferredKind === "object" || idxField.inferredKind === "array") {
       lines.push(
-        `CREATE INDEX IF NOT EXISTS "ix_${tableSlug}_${colSlug}_gin" ON ${tableRef} USING GIN (${colId});`
+        `CREATE INDEX IF NOT EXISTS ${formatSqlIdentifier(`ix_${tableSlug}_${colSlug}_gin`, "postgres")} ON ${tableRef} USING GIN (${colId});`
       );
     } else if (idxField.inferredKind === "datetime") {
       lines.push(
-        `CREATE INDEX IF NOT EXISTS "ix_${tableSlug}_${colSlug}" ON ${tableRef} (${colId} DESC);`
+        `CREATE INDEX IF NOT EXISTS ${formatSqlIdentifier(`ix_${tableSlug}_${colSlug}`, "postgres")} ON ${tableRef} (${colId} DESC);`
       );
     } else {
       lines.push(
-        `CREATE INDEX IF NOT EXISTS "ix_${tableSlug}_${colSlug}" ON ${tableRef} (${colId});`
+        `CREATE INDEX IF NOT EXISTS ${formatSqlIdentifier(`ix_${tableSlug}_${colSlug}`, "postgres")} ON ${tableRef} (${colId});`
       );
     }
   }
 
   if (!hasCreatedAt) {
     lines.push(
-      `CREATE INDEX IF NOT EXISTS "ix_${tableSlug}_created_at" ON ${tableRef} ("created_at" DESC);`
+      `CREATE INDEX IF NOT EXISTS ${formatSqlIdentifier(`ix_${tableSlug}_created_at`, "postgres")} ON ${tableRef} ("created_at" DESC);`
     );
   }
 
@@ -2733,8 +3636,9 @@ function generatePostgresDdl(entity: EntityModel): string {
 
 function generateSqlServerDdl(entity: EntityModel): string {
   const tableRef = formatTableTarget(entity, "sqlserver");
+  const tableRefLiteral = escapeTSqlStringLiteral(tableRef);
   const safeTableName = entity.tableName.replace(/[^A-Za-z0-9_]/g, "_");
-  const pkField = entity.fields.find((f) => f.isPrimaryKey) ?? null;
+  const pkFields = getPrimaryKeyFields(entity);
   const colNamesLower = new Set(
     entity.fields.map((f) => f.sqlColumnName.toLowerCase())
   );
@@ -2744,9 +3648,10 @@ function generateSqlServerDdl(entity: EntityModel): string {
     colNamesLower.has("updated_at") || colNamesLower.has("updatedat");
 
   const columnLines: string[] = [];
-  const effectivePkCol = pkField?.sqlColumnName ?? "id";
+  const effectivePkCols =
+    pkFields.length > 0 ? pkFields.map((f) => f.sqlColumnName) : ["id"];
 
-  if (!pkField) {
+  if (pkFields.length === 0) {
     columnLines.push(
       `    [id] UNIQUEIDENTIFIER NOT NULL CONSTRAINT [DF_${safeTableName}_id] DEFAULT NEWSEQUENTIALID()`
     );
@@ -2758,7 +3663,7 @@ function generateSqlServerDdl(entity: EntityModel): string {
     const identityClause = field.isIdentity ? " IDENTITY(1,1)" : "";
     const nullConstraint = field.nullable ? "NULL" : "NOT NULL";
     let defaultClause = "";
-    if (field.isPrimaryKey && field.inferredKind === "guid") {
+    if (pkFields.length === 1 && field.isPrimaryKey && field.inferredKind === "guid") {
       defaultClause = ` CONSTRAINT [DF_${safeTableName}_${safeColName}] DEFAULT NEWSEQUENTIALID()`;
     } else if (
       (field.sqlColumnName.toLowerCase() === "created_at" ||
@@ -2788,13 +3693,16 @@ function generateSqlServerDdl(entity: EntityModel): string {
     );
   }
 
+  const pkColumnsAscSql = effectivePkCols
+    .map((col) => `${formatSqlIdentifier(col, "sqlserver")} ASC`)
+    .join(", ");
   columnLines.push(
-    `    CONSTRAINT [PK_${safeTableName}] PRIMARY KEY CLUSTERED (${formatSqlIdentifier(effectivePkCol, "sqlserver")} ASC)`
+    `    CONSTRAINT [PK_${safeTableName}] PRIMARY KEY CLUSTERED (${pkColumnsAscSql})`
   );
 
   const lines: string[] = [
     "-- SQL Server (T-SQL) DDL",
-    `IF OBJECT_ID(N'${tableRef}', N'U') IS NULL`,
+    `IF OBJECT_ID(N'${tableRefLiteral}', N'U') IS NULL`,
     "BEGIN",
     `CREATE TABLE ${tableRef} (`,
     columnLines.join(",\n"),
@@ -2802,7 +3710,7 @@ function generateSqlServerDdl(entity: EntityModel): string {
     "END;",
   ];
 
-  const indexFields = pickIndexFields(entity, effectivePkCol);
+  const indexFields = pickIndexFields(entity, effectivePkCols);
   for (const idxField of indexFields) {
     if (idxField.inferredKind === "object" || idxField.inferredKind === "array" || idxField.isUnboundedText) {
       continue;
@@ -2812,7 +3720,7 @@ function generateSqlServerDdl(entity: EntityModel): string {
     const idxName = `IX_${safeTableName}_${safeColName}`;
     const direction = idxField.inferredKind === "datetime" ? "DESC" : "ASC";
     lines.push(
-      `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'${idxName}' AND object_id = OBJECT_ID(N'${tableRef}'))`,
+      `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'${escapeTSqlStringLiteral(idxName)}' AND object_id = OBJECT_ID(N'${tableRefLiteral}'))`,
       `    CREATE NONCLUSTERED INDEX [${idxName}] ON ${tableRef} (${colId} ${direction});`
     );
   }
@@ -2820,7 +3728,7 @@ function generateSqlServerDdl(entity: EntityModel): string {
   if (!hasCreatedAt) {
     const createdIdx = `IX_${safeTableName}_created_at`;
     lines.push(
-      `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'${createdIdx}' AND object_id = OBJECT_ID(N'${tableRef}'))`,
+      `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'${escapeTSqlStringLiteral(createdIdx)}' AND object_id = OBJECT_ID(N'${tableRefLiteral}'))`,
       `    CREATE NONCLUSTERED INDEX [${createdIdx}] ON ${tableRef} ([created_at] DESC);`
     );
   }

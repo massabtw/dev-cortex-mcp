@@ -94,11 +94,23 @@ interface ColumnUsage {
   role: "EQUALITY" | "JOIN" | "RANGE" | "SORT" | "GIN_TRGM";
   direction?: "ASC" | "DESC";
   source: string;
+  disjointGroup?: string;
 }
 
 interface ScopeContext {
+  parent: ScopeContext | null;
   tables: TableEntry[];
   aliasMap: Map<string, TableEntry>;
+  cteNames: Set<string>;
+}
+
+interface PendingBlock {
+  tokens: SqlToken[];
+  start: number;
+  end: number;
+  parenMap: Int32Array;
+  parentScope: ScopeContext | null;
+  isTopLevel: boolean;
 }
 
 interface YearMonthCandidate {
@@ -117,11 +129,11 @@ interface AnalysisContext {
   cteNames: Set<string>;
   tablesDetected: Array<{ table: string; alias: string }>;
   tableSeenKeys: Set<string>;
-  globalAliasMap: Map<string, TableEntry>;
   issues: SqlIssue[];
   issueDedupe: Set<string>;
   replacements: TextReplacement[];
   usages: ColumnUsage[];
+  pendingBlocks: PendingBlock[];
 }
 
 const CLAUSE_STOP_KEYWORDS = new Set([
@@ -375,8 +387,36 @@ function tokenizeSql(sql: string): SqlToken[] {
       continue;
     }
 
-    // Unicode/Escaped string literal N'...' or E'...'
-    if ((ch === "N" || ch === "n" || ch === "E" || ch === "e") && next === "'") {
+    // PostgreSQL C-style escaped string literal E'...'
+    if ((ch === "E" || ch === "e") && next === "'") {
+      const start = i;
+      i += 2;
+      let val = "";
+      while (i < len) {
+        if (sql[i] === "\\" && i + 1 < len) {
+          const esc = sql[i + 1];
+          if (esc === "n") val += "\n";
+          else if (esc === "r") val += "\r";
+          else if (esc === "t") val += "\t";
+          else val += esc;
+          i += 2;
+        } else if (sql[i] === "'" && sql[i + 1] === "'") {
+          val += "'";
+          i += 2;
+        } else if (sql[i] === "'") {
+          i++;
+          break;
+        } else {
+          val += sql[i++];
+        }
+      }
+      const raw = sql.slice(start, i);
+      tokens.push({ type: "string", raw, upper: raw.toUpperCase(), value: val, start, end: i });
+      continue;
+    }
+
+    // Unicode string literal N'...'
+    if ((ch === "N" || ch === "n") && next === "'") {
       const start = i;
       i += 2;
       let val = "";
@@ -417,17 +457,30 @@ function tokenizeSql(sql: string): SqlToken[] {
       continue;
     }
 
-    // Postgres dollar-quoted string $$...$$
-    if (ch === "$" && next === "$") {
-      const start = i;
-      i += 2;
-      const endIdx = sql.indexOf("$$", i);
-      const bodyEnd = endIdx === -1 ? len : endIdx;
-      const val = sql.slice(i, bodyEnd);
-      i = endIdx === -1 ? len : endIdx + 2;
-      const raw = sql.slice(start, i);
-      tokens.push({ type: "string", raw, upper: raw, value: val, start, end: i });
-      continue;
+    // Postgres dollar-quoted string $$...$$ or $tag$...$tag$
+    if (ch === "$") {
+      let tagEnd = -1;
+      if (next === "$") {
+        tagEnd = i + 1;
+      } else if (i + 1 < len && /[A-Za-z_]/.test(sql[i + 1])) {
+        let j = i + 2;
+        while (j < len && /[A-Za-z0-9_]/.test(sql[j])) j++;
+        if (j < len && sql[j] === "$") {
+          tagEnd = j;
+        }
+      }
+      if (tagEnd !== -1) {
+        const start = i;
+        const tag = sql.slice(i, tagEnd + 1);
+        const contentStart = tagEnd + 1;
+        const endIdx = sql.indexOf(tag, contentStart);
+        const bodyEnd = endIdx === -1 ? len : endIdx;
+        const val = sql.slice(contentStart, bodyEnd);
+        i = endIdx === -1 ? len : endIdx + tag.length;
+        const raw = sql.slice(start, i);
+        tokens.push({ type: "string", raw, upper: raw, value: val, start, end: i });
+        continue;
+      }
     }
 
     // SQL Server bracketed identifier [...]
@@ -598,6 +651,127 @@ function findMatchingParen(tokens: SqlToken[], openIdx: number): number {
   return tokens.length - 1;
 }
 
+function buildParenMap(tokens: SqlToken[]): Int32Array {
+  const map = new Int32Array(tokens.length);
+  map.fill(-1);
+  const stack: number[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const r = tokens[i].raw;
+    if (r === "(") {
+      stack.push(i);
+    } else if (r === ")" && stack.length > 0) {
+      const open = stack.pop()!;
+      map[open] = i;
+      map[i] = open;
+    }
+  }
+  return map;
+}
+
+function matchParen(
+  tokens: SqlToken[],
+  idx: number,
+  parenMap?: Int32Array,
+  endBound = tokens.length
+): number {
+  if (parenMap) {
+    const m = parenMap[idx];
+    if (m > idx && m < endBound) return m;
+  }
+  let depth = 0;
+  for (let i = idx; i < endBound; i++) {
+    if (tokens[i].raw === "(") depth++;
+    else if (tokens[i].raw === ")") {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return endBound - 1;
+}
+
+function stripOuterParensRange(
+  tokens: SqlToken[],
+  parenMap: Int32Array,
+  start: number,
+  end: number
+): { start: number; end: number } {
+  while (
+    end - start >= 2 &&
+    tokens[start].raw === "(" &&
+    tokens[end - 1].raw === ")" &&
+    parenMap[start] === end - 1
+  ) {
+    start++;
+    end--;
+  }
+  return { start, end };
+}
+
+function splitBooleanClauseRange(
+  tokens: SqlToken[],
+  parenMap: Int32Array,
+  start: number,
+  end: number
+): Array<{ connector: "START" | "AND" | "OR"; connectorTok?: SqlToken; start: number; end: number }> {
+  const items: Array<{ connector: "START" | "AND" | "OR"; connectorTok?: SqlToken; start: number; end: number }> = [];
+  let inBetween = false;
+  let segStart = start;
+  let currentConnector: "START" | "AND" | "OR" = "START";
+  let currentConnectorTok: SqlToken | undefined;
+
+  for (let i = start; i < end; i++) {
+    const t = tokens[i];
+    if (t.raw === "(") {
+      const match = parenMap[i];
+      if (match > i && match < end) {
+        i = match;
+        continue;
+      }
+      let depth = 1;
+      while (i + 1 < end && depth > 0) {
+        i++;
+        if (tokens[i].raw === "(") depth++;
+        else if (tokens[i].raw === ")") depth--;
+      }
+      continue;
+    }
+    if (t.raw === ")") continue;
+
+    if (t.upper === "BETWEEN") {
+      inBetween = true;
+      continue;
+    }
+
+    if (t.upper === "AND" && inBetween) {
+      inBetween = false;
+      continue;
+    }
+
+    if (t.upper === "AND" || t.upper === "OR") {
+      items.push({
+        connector: currentConnector,
+        connectorTok: currentConnectorTok,
+        start: segStart,
+        end: i,
+      });
+      currentConnector = t.upper;
+      currentConnectorTok = t;
+      segStart = i + 1;
+    }
+  }
+
+  if (segStart < end) {
+    items.push({
+      connector: currentConnector,
+      connectorTok: currentConnectorTok,
+      start: segStart,
+      end,
+    });
+  }
+
+  return items;
+}
+
 function isIdentToken(tok: SqlToken | undefined): boolean {
   return !!tok && (tok.type === "word" || tok.type === "quoted_ident");
 }
@@ -608,18 +782,40 @@ function sliceRaw(query: string, tokens: SqlToken[], startIdx: number, endIdx: n
 }
 
 function stripOuterParens(tokens: SqlToken[]): SqlToken[] {
-  let start = 0;
-  let end = tokens.length - 1;
-  while (start < end && tokens[start].raw === "(") {
-    const match = findMatchingParen(tokens, start);
-    if (match === end) {
-      start++;
-      end--;
-    } else {
-      break;
+  const n = tokens.length;
+  if (n < 2 || tokens[0].raw !== "(" || tokens[n - 1].raw !== ")") {
+    return tokens;
+  }
+
+  let lead = 0;
+  while (lead < n && tokens[lead].raw === "(") lead++;
+  let trail = 0;
+  while (trail < n - lead && tokens[n - 1 - trail].raw === ")") trail++;
+
+  const maxStrip = Math.min(lead, trail);
+  if (maxStrip === 0) return tokens;
+
+  let depth = 0;
+  let minMidDepth = maxStrip;
+  const checkEnd = n - maxStrip;
+  for (let i = 0; i < n; i++) {
+    const r = tokens[i].raw;
+    if (r === "(") {
+      depth++;
+    } else if (r === ")") {
+      depth--;
+      if (i < checkEnd && depth < minMidDepth) {
+        minMidDepth = depth;
+      }
     }
   }
-  return tokens.slice(start, end + 1);
+
+  if (depth !== 0 || minMidDepth <= 0) {
+    return tokens;
+  }
+
+  const stripCount = Math.min(maxStrip, minMidDepth);
+  return tokens.slice(stripCount, n - stripCount);
 }
 
 /**
@@ -739,16 +935,9 @@ function registerTable(ctx: AnalysisContext, scope: ScopeContext, entry: TableEn
 
   if (entry.alias) {
     scope.aliasMap.set(entry.alias.toLowerCase(), entry);
-    ctx.globalAliasMap.set(entry.alias.toLowerCase(), entry);
   }
   scope.aliasMap.set(entry.shortName.toLowerCase(), entry);
   scope.aliasMap.set(entry.table.toLowerCase(), entry);
-  if (!ctx.globalAliasMap.has(entry.shortName.toLowerCase())) {
-    ctx.globalAliasMap.set(entry.shortName.toLowerCase(), entry);
-  }
-  if (!ctx.globalAliasMap.has(entry.table.toLowerCase())) {
-    ctx.globalAliasMap.set(entry.table.toLowerCase(), entry);
-  }
 
   if (!entry.isCte) {
     const dedupeKey = `${entry.table.toLowerCase()}::${entry.alias.toLowerCase()}`;
@@ -878,23 +1067,35 @@ function extractColumnRefsFromExpr(tokens: SqlToken[]): ColumnRef[] {
   return refs;
 }
 
+function isCteInScope(name: string, scope: ScopeContext): boolean {
+  const lower = name.toLowerCase();
+  let cur: ScopeContext | null = scope;
+  while (cur) {
+    if (cur.cteNames.has(lower)) return true;
+    cur = cur.parent;
+  }
+  return false;
+}
+
 /**
  * Resolves a ColumnRef to its physical table entry (returning null if CTE or ambiguous).
  */
 function resolveColumnTable(
   col: ColumnRef,
   scope: ScopeContext,
-  ctx: AnalysisContext
+  _ctx: AnalysisContext
 ): TableEntry | null {
   if (col.qualifier) {
     const qLower = col.qualifier.toLowerCase();
     const shortQ = qLower.includes(".") ? qLower.split(".").pop() ?? qLower : qLower;
-    const found =
-      scope.aliasMap.get(qLower) ??
-      scope.aliasMap.get(shortQ) ??
-      ctx.globalAliasMap.get(qLower) ??
-      ctx.globalAliasMap.get(shortQ);
-    if (found && !found.isCte) return found;
+    let cur: ScopeContext | null = scope;
+    while (cur) {
+      const found = cur.aliasMap.get(qLower) ?? cur.aliasMap.get(shortQ);
+      if (found) {
+        return found.isCte ? null : found;
+      }
+      cur = cur.parent;
+    }
     return null;
   }
 
@@ -913,23 +1114,40 @@ function parseTableFactor(
   startIdx: number,
   ctx: AnalysisContext,
   scope: ScopeContext,
-  analyzeSubqueryFn: (subTokens: SqlToken[], parentScope: ScopeContext) => void
+  analyzeSubqueryFn: (subTokens: SqlToken[], parentScope: ScopeContext) => void,
+  bound = tokens.length,
+  parenMap?: Int32Array,
+  analyzeSubqueryRangeFn?: (subStart: number, subEnd: number, parentScope: ScopeContext) => void
 ): number {
   let idx = startIdx;
-  if (idx >= tokens.length) return idx;
+  if (idx >= bound) return idx;
 
-  // Skip LATERAL keyword if present
+  // Skip LATERAL / ONLY keywords if present
   if (tokens[idx].upper === "LATERAL") idx++;
-  if (idx >= tokens.length) return idx;
+  if (idx < bound && tokens[idx].upper === "ONLY") idx++;
+  if (idx >= bound) return idx;
 
   // Derived table: FROM (SELECT ...) [AS] alias
   if (tokens[idx].raw === "(") {
-    const closeIdx = findMatchingParen(tokens, idx);
-    const inner = tokens.slice(idx + 1, closeIdx);
-    analyzeSubqueryFn(inner, scope);
+    const closeIdx = matchParen(tokens, idx, parenMap, bound);
+    if (analyzeSubqueryRangeFn) {
+      analyzeSubqueryRangeFn(idx + 1, closeIdx, scope);
+    } else {
+      analyzeSubqueryFn(tokens.slice(idx + 1, closeIdx), scope);
+    }
     idx = closeIdx + 1;
-    if (idx < tokens.length && tokens[idx].upper === "AS") idx++;
-    if (idx < tokens.length && isIdentToken(tokens[idx]) && !RESERVED_NON_ALIAS_KEYWORDS.has(tokens[idx].upper)) {
+    if (idx < bound && tokens[idx].upper === "AS") idx++;
+    if (idx < bound && isIdentToken(tokens[idx]) && !RESERVED_NON_ALIAS_KEYWORDS.has(tokens[idx].upper)) {
+      const derivedAlias = tokens[idx].value;
+      const derivedEntry: TableEntry = {
+        table: derivedAlias,
+        shortName: derivedAlias,
+        alias: derivedAlias,
+        key: `${derivedAlias.toLowerCase()}::${derivedAlias.toLowerCase()}`,
+        isCte: true,
+      };
+      scope.tables.push(derivedEntry);
+      scope.aliasMap.set(derivedAlias.toLowerCase(), derivedEntry);
       idx++;
     }
     return idx;
@@ -937,14 +1155,24 @@ function parseTableFactor(
 
   const ident = parseDottedIdent(tokens, idx);
   if (!ident) return idx + 1;
-  idx = ident.nextIdx;
+  idx = Math.min(ident.nextIdx, bound);
 
   // Table-valued function: FROM dbo.SplitString(...) alias
-  if (idx < tokens.length && tokens[idx].raw === "(") {
-    const closeIdx = findMatchingParen(tokens, idx);
+  if (idx < bound && tokens[idx].raw === "(") {
+    const closeIdx = matchParen(tokens, idx, parenMap, bound);
     idx = closeIdx + 1;
-    if (idx < tokens.length && tokens[idx].upper === "AS") idx++;
-    if (idx < tokens.length && isIdentToken(tokens[idx]) && !RESERVED_NON_ALIAS_KEYWORDS.has(tokens[idx].upper)) {
+    if (idx < bound && tokens[idx].upper === "AS") idx++;
+    if (idx < bound && isIdentToken(tokens[idx]) && !RESERVED_NON_ALIAS_KEYWORDS.has(tokens[idx].upper)) {
+      const tvfAlias = tokens[idx].value;
+      const tvfEntry: TableEntry = {
+        table: tvfAlias,
+        shortName: tvfAlias,
+        alias: tvfAlias,
+        key: `${tvfAlias.toLowerCase()}::${tvfAlias.toLowerCase()}`,
+        isCte: true,
+      };
+      scope.tables.push(tvfEntry);
+      scope.aliasMap.set(tvfAlias.toLowerCase(), tvfEntry);
       idx++;
     }
     return idx;
@@ -952,17 +1180,17 @@ function parseTableFactor(
 
   const fullName = ident.parts.join(".");
   const shortName = ident.parts[ident.parts.length - 1];
-  const isCte = ctx.cteNames.has(fullName.toLowerCase()) || ctx.cteNames.has(shortName.toLowerCase());
+  const isCte = isCteInScope(fullName, scope) || isCteInScope(shortName, scope);
 
   let alias = "";
-  if (idx < tokens.length && tokens[idx].upper === "AS") {
+  if (idx < bound && tokens[idx].upper === "AS") {
     idx++;
-    if (idx < tokens.length && isIdentToken(tokens[idx]) && !RESERVED_NON_ALIAS_KEYWORDS.has(tokens[idx].upper)) {
+    if (idx < bound && isIdentToken(tokens[idx]) && !RESERVED_NON_ALIAS_KEYWORDS.has(tokens[idx].upper)) {
       alias = tokens[idx].value;
       idx++;
     }
   } else if (
-    idx < tokens.length &&
+    idx < bound &&
     isIdentToken(tokens[idx]) &&
     !RESERVED_NON_ALIAS_KEYWORDS.has(tokens[idx].upper)
   ) {
@@ -971,10 +1199,10 @@ function parseTableFactor(
   }
 
   // Skip SQL Server table hints: WITH (NOLOCK) or (NOLOCK)
-  if (idx < tokens.length && tokens[idx].upper === "WITH" && tokens[idx + 1]?.raw === "(") {
-    idx = findMatchingParen(tokens, idx + 1) + 1;
-  } else if (idx < tokens.length && tokens[idx].raw === "(") {
-    const closeIdx = findMatchingParen(tokens, idx);
+  if (idx < bound && tokens[idx].upper === "WITH" && tokens[idx + 1]?.raw === "(") {
+    idx = matchParen(tokens, idx + 1, parenMap, bound) + 1;
+  } else if (idx < bound && tokens[idx].raw === "(") {
+    const closeIdx = matchParen(tokens, idx, parenMap, bound);
     const hintText = tokens
       .slice(idx + 1, closeIdx)
       .map((t) => t.upper)
@@ -1159,7 +1387,99 @@ function splitTopLevelArgs(tokens: SqlToken[]): SqlToken[][] {
 }
 
 function analyzeWrappedExpr(rawSideTokens: SqlToken[]): WrappedExprMatch | null {
-  const tokens = stripOuterParens(rawSideTokens);
+  const initialTokens = stripOuterParens(rawSideTokens);
+  if (initialTokens.length === 0) return null;
+
+  let parenMatch: Int32Array | null = null;
+  if (initialTokens.length > 32) {
+    parenMatch = new Int32Array(initialTokens.length);
+    parenMatch.fill(-1);
+    const stack: number[] = [];
+    for (let i = 0; i < initialTokens.length; i++) {
+      if (initialTokens[i].raw === "(") stack.push(i);
+      else if (initialTokens[i].raw === ")" && stack.length > 0) {
+        const open = stack.pop()!;
+        parenMatch[open] = i;
+        parenMatch[i] = open;
+      }
+    }
+  }
+
+  const matchParenAt = (openIdx: number, endBound: number): number => {
+    if (parenMatch) {
+      const m = parenMatch[openIdx];
+      return m !== -1 && m <= endBound ? m : endBound;
+    }
+    let d = 0;
+    for (let i = openIdx; i <= endBound; i++) {
+      if (initialTokens[i].raw === "(") d++;
+      else if (initialTokens[i].raw === ")") {
+        d--;
+        if (d === 0) return i;
+      }
+    }
+    return endBound;
+  };
+
+  // Iteratively unwrap nested UPPER / LOWER / TRIM / LTRIM / RTRIM / BTRIM wrappers without recursion
+  let lo = 0;
+  let hi = initialTokens.length - 1;
+  let outerCaseTrim: {
+    kind: "UPPER_LOWER" | "TRIM";
+    funcName: string;
+    trimUpperOrLower: "UPPER" | "LOWER" | "TRIM";
+  } | null = null;
+
+  while (lo + 2 <= hi) {
+    while (lo < hi && initialTokens[lo].raw === "(" && matchParenAt(lo, hi) === hi) {
+      lo++;
+      hi--;
+    }
+    if (lo + 2 > hi) break;
+    const fnTok = initialTokens[lo];
+    if (fnTok.type !== "word" || initialTokens[lo + 1].raw !== "(") break;
+    if (matchParenAt(lo + 1, hi) !== hi) break;
+    const fn = fnTok.upper;
+    if (fn !== "UPPER" && fn !== "LOWER" && fn !== "LTRIM" && fn !== "RTRIM" && fn !== "TRIM" && fn !== "BTRIM") {
+      break;
+    }
+    if (!outerCaseTrim) {
+      outerCaseTrim =
+        fn === "UPPER" || fn === "LOWER"
+          ? { kind: "UPPER_LOWER", funcName: fn, trimUpperOrLower: fn }
+          : { kind: "TRIM", funcName: fn, trimUpperOrLower: "TRIM" };
+    }
+    const innerLo = lo + 2;
+    let innerHi = hi - 1;
+    if (fn === "LTRIM" || fn === "RTRIM" || fn === "TRIM" || fn === "BTRIM") {
+      let d = 0;
+      for (let k = innerLo; k <= innerHi; k++) {
+        if (initialTokens[k].raw === "(") d++;
+        else if (initialTokens[k].raw === ")") d--;
+        else if (d === 0 && initialTokens[k].raw === ",") {
+          innerHi = k - 1;
+          break;
+        }
+      }
+    }
+    lo = innerLo;
+    hi = innerHi;
+  }
+
+  const tokens = lo === 0 && hi === initialTokens.length - 1 ? initialTokens : initialTokens.slice(lo, hi + 1);
+  if (outerCaseTrim) {
+    const col = parsePureColumnRef(tokens) ?? extractColumnRefsFromExpr(tokens)[0];
+    if (col) {
+      return {
+        kind: outerCaseTrim.kind,
+        funcName: outerCaseTrim.funcName,
+        col,
+        trimUpperOrLower: outerCaseTrim.trimUpperOrLower,
+      };
+    }
+    return null;
+  }
+
   if (tokens.length === 0) return null;
 
   // 1. Check Postgres `col::type` cast at top level
@@ -1182,7 +1502,7 @@ function analyzeWrappedExpr(rawSideTokens: SqlToken[]): WrappedExprMatch | null 
     }
   }
 
-  // 2. Check top-level arithmetic: `col + 1`, `1 + col`, `col * 2`, etc.
+  // 2. Check top-level arithmetic or string concatenation `||`: `col + 1`, `1 + col`, `col || '-v1'`, etc.
   depth = 0;
   for (let i = 0; i < tokens.length; i++) {
     if (tokens[i].raw === "(") {
@@ -1195,6 +1515,16 @@ function analyzeWrappedExpr(rawSideTokens: SqlToken[]): WrappedExprMatch | null 
     }
     if (depth !== 0) continue;
     const op = tokens[i].raw;
+    if (op === "||" && i > 0 && i < tokens.length - 1) {
+      const allCols = extractColumnRefsFromExpr(tokens);
+      if (allCols.length > 0) {
+        return {
+          kind: "OTHER_FUNC",
+          funcName: "||",
+          col: allCols[0],
+        };
+      }
+    }
     if ((op === "+" || op === "-" || op === "*" || op === "/") && i > 0 && i < tokens.length - 1) {
       const left = tokens.slice(0, i);
       const right = tokens.slice(i + 1);
@@ -1285,34 +1615,6 @@ function analyzeWrappedExpr(rawSideTokens: SqlToken[]): WrappedExprMatch | null 
         const unit = args[0][0]?.value?.toLowerCase() ?? "";
         const col = parsePureColumnRef(args[1]) ?? extractColumnRefsFromExpr(args[1])[0];
         if (col) return { kind: "DATE_TRUNC", funcName: fn, col, truncUnit: unit };
-      }
-
-      if ((fn === "UPPER" || fn === "LOWER") && args.length === 1) {
-        // Unwrap nested LTRIM/RTRIM/TRIM if e.g. UPPER(TRIM(col))
-        const nested = analyzeWrappedExpr(args[0]);
-        const col = nested?.col ?? parsePureColumnRef(args[0]) ?? extractColumnRefsFromExpr(args[0])[0];
-        if (col) {
-          return {
-            kind: "UPPER_LOWER",
-            funcName: fn,
-            col,
-            trimUpperOrLower: fn,
-          };
-        }
-      }
-
-      if ((fn === "LTRIM" || fn === "RTRIM" || fn === "TRIM" || fn === "BTRIM") && args.length >= 1) {
-        const targetArg = args[0];
-        const nested = analyzeWrappedExpr(targetArg);
-        const col = nested?.col ?? parsePureColumnRef(targetArg) ?? extractColumnRefsFromExpr(targetArg)[0];
-        if (col) {
-          return {
-            kind: "TRIM",
-            funcName: fn,
-            col,
-            trimUpperOrLower: "TRIM",
-          };
-        }
       }
 
       if (fn === "LEFT" && args.length === 2) {
@@ -1409,7 +1711,8 @@ function recordColumnUsage(
   col: ColumnRef,
   role: RecommendedIndex["columns"][number]["role"],
   direction?: "ASC" | "DESC",
-  source = ""
+  source = "",
+  disjointGroup?: string
 ): void {
   const tableEntry = resolveColumnTable(col, scope, ctx);
   if (!tableEntry || tableEntry.isCte) return;
@@ -1421,6 +1724,7 @@ function recordColumnUsage(
     role,
     direction,
     source,
+    ...(disjointGroup ? { disjointGroup } : {}),
   });
 }
 
@@ -1477,8 +1781,9 @@ function buildSargableRewrite(
     const yearNum = parseNumericToken(cleanOther);
     if (yearNum !== null && Number.isInteger(yearNum) && yearNum >= 1000 && yearNum <= 9999) {
       const yStr = String(yearNum).padStart(4, "0");
-      const nextYStr = String(yearNum + 1).padStart(4, "0");
-      if (op === "=") {
+      const hasNextYear = yearNum < 9999;
+      const nextYStr = hasNextYear ? String(yearNum + 1).padStart(4, "0") : "";
+      if (op === "=" && hasNextYear) {
         return {
           rewriteText: maybeWrap(`${colText} >= '${yStr}-01-01' AND ${colText} < '${nextYStr}-01-01'`),
           role: "RANGE",
@@ -1492,7 +1797,7 @@ function buildSargableRewrite(
           note: `Rewrote ${wrapped.funcName}(${colText}) >= ${yearNum} to a SARGable lower-bound date predicate.`,
         };
       }
-      if (op === ">") {
+      if (op === ">" && hasNextYear) {
         return {
           rewriteText: `${colText} >= '${nextYStr}-01-01'`,
           role: "RANGE",
@@ -1506,7 +1811,7 @@ function buildSargableRewrite(
           note: `Rewrote ${wrapped.funcName}(${colText}) < ${yearNum} to a SARGable upper-bound date predicate.`,
         };
       }
-      if (op === "<=") {
+      if (op === "<=" && hasNextYear) {
         return {
           rewriteText: `${colText} < '${nextYStr}-01-01'`,
           role: "RANGE",
@@ -1570,8 +1875,35 @@ function buildSargableRewrite(
       cleanOther.length === 1 &&
       cleanOther[0].type === "string"
     ) {
-      const lit = cleanOther[0].value.replace(/'/g, "''");
-      if (wrapped.substrLen === undefined || cleanOther[0].value.length === wrapped.substrLen) {
+      const rawPrefix = cleanOther[0].value;
+      if (wrapped.substrLen === undefined || rawPrefix.length === wrapped.substrLen) {
+        const hasLikeWildcards =
+          dialect === "sqlserver" ? /[%_\[]/.test(rawPrefix) : /[%_\\]/.test(rawPrefix);
+        if (hasLikeWildcards) {
+          if (dialect === "sqlserver") {
+            const escaped = rawPrefix
+              .replace(/\[/g, "[[]")
+              .replace(/%/g, "[%]")
+              .replace(/_/g, "[_]")
+              .replace(/'/g, "''");
+            return {
+              rewriteText: `${colText} LIKE '${escaped}%'`,
+              role: "RANGE",
+              note: `Rewrote ${wrapped.funcName}(${colText}, ...) to escaped SARGable prefix LIKE '${escaped}%' (supports B-Tree index seek).`,
+            };
+          }
+          const escaped = rawPrefix
+            .replace(/\\/g, "\\\\")
+            .replace(/%/g, "\\%")
+            .replace(/_/g, "\\_")
+            .replace(/'/g, "''");
+          return {
+            rewriteText: `${colText} LIKE '${escaped}%' ESCAPE '\\'`,
+            role: "RANGE",
+            note: `Rewrote ${wrapped.funcName}(${colText}, ...) to escaped SARGable prefix LIKE '${escaped}%' ESCAPE '\\' (supports B-Tree index seek).`,
+          };
+        }
+        const lit = rawPrefix.replace(/'/g, "''");
         return {
           rewriteText: `${colText} LIKE '${lit}%'`,
           role: "RANGE",
@@ -1596,20 +1928,80 @@ function buildSargableRewrite(
     if (isDateTarget && cleanOther.length === 1 && cleanOther[0].type === "string") {
       const val = cleanOther[0].value;
       const nextDay = addOneDayIso(val);
-      if (nextDay && op === "=") {
-        return {
-          rewriteText: maybeWrap(`${colText} >= '${val}' AND ${colText} < '${nextDay}'`),
-          role: "RANGE",
-          note: `Rewrote ${wrapped.funcName} date truncation on ${colText} into an index-seekable half-open range.`,
-        };
+      if (nextDay) {
+        if (op === "=") {
+          return {
+            rewriteText: maybeWrap(`${colText} >= '${val}' AND ${colText} < '${nextDay}'`),
+            role: "RANGE",
+            note: `Rewrote ${wrapped.funcName} date truncation on ${colText} into an index-seekable half-open range.`,
+          };
+        }
+        if (op === ">") {
+          return {
+            rewriteText: `${colText} >= '${nextDay}'`,
+            role: "RANGE",
+            note: `Rewrote ${wrapped.funcName} date > '${val}' on ${colText} to >= '${nextDay}' (preserving timestamp semantics).`,
+          };
+        }
+        if (op === "<=") {
+          return {
+            rewriteText: `${colText} < '${nextDay}'`,
+            role: "RANGE",
+            note: `Rewrote ${wrapped.funcName} date <= '${val}' on ${colText} to < '${nextDay}' (including full day).`,
+          };
+        }
+        if (op === ">=") {
+          return {
+            rewriteText: `${colText} >= '${val}'`,
+            role: "RANGE",
+            note: `Rewrote ${wrapped.funcName} date >= '${val}' on ${colText} to a direct range predicate.`,
+          };
+        }
+        if (op === "<") {
+          return {
+            rewriteText: `${colText} < '${val}'`,
+            role: "RANGE",
+            note: `Rewrote ${wrapped.funcName} date < '${val}' on ${colText} to a direct range predicate.`,
+          };
+        }
       }
       const monthRange = addOneMonthIso(val);
-      if (monthRange && op === "=") {
-        return {
-          rewriteText: maybeWrap(`${colText} >= '${monthRange.start}' AND ${colText} < '${monthRange.end}'`),
-          role: "RANGE",
-          note: `Rewrote ${wrapped.funcName} month truncation on ${colText} into an index-seekable half-open range.`,
-        };
+      if (monthRange) {
+        if (op === "=") {
+          return {
+            rewriteText: maybeWrap(`${colText} >= '${monthRange.start}' AND ${colText} < '${monthRange.end}'`),
+            role: "RANGE",
+            note: `Rewrote ${wrapped.funcName} month truncation on ${colText} into an index-seekable half-open range.`,
+          };
+        }
+        if (op === ">") {
+          return {
+            rewriteText: `${colText} >= '${monthRange.end}'`,
+            role: "RANGE",
+            note: `Rewrote ${wrapped.funcName} month > '${val}' on ${colText} to >= '${monthRange.end}'.`,
+          };
+        }
+        if (op === "<=") {
+          return {
+            rewriteText: `${colText} < '${monthRange.end}'`,
+            role: "RANGE",
+            note: `Rewrote ${wrapped.funcName} month <= '${val}' on ${colText} to < '${monthRange.end}'.`,
+          };
+        }
+        if (op === ">=") {
+          return {
+            rewriteText: `${colText} >= '${monthRange.start}'`,
+            role: "RANGE",
+            note: `Rewrote ${wrapped.funcName} month >= '${val}' on ${colText}.`,
+          };
+        }
+        if (op === "<") {
+          return {
+            rewriteText: `${colText} < '${monthRange.start}'`,
+            role: "RANGE",
+            note: `Rewrote ${wrapped.funcName} month < '${val}' on ${colText}.`,
+          };
+        }
       }
     }
 
@@ -1626,9 +2018,14 @@ function buildSargableRewrite(
       };
     }
 
-    // General type cast on column: move conversion to RHS parameter/literal
+    // General type cast on column: move conversion to RHS parameter/literal (skip unquoting leading-zero codes!)
     const isStringCast = /\bVARCHAR\b|\bNVARCHAR\b|\bCHAR\b|\bTEXT\b/.test(targetType);
-    if (isStringCast && cleanOther.length === 1 && cleanOther[0].type === "string" && /^\d+$/.test(cleanOther[0].value)) {
+    if (
+      isStringCast &&
+      cleanOther.length === 1 &&
+      cleanOther[0].type === "string" &&
+      /^(?:0|[1-9]\d*)$/.test(cleanOther[0].value)
+    ) {
       return {
         rewriteText: `${colText} ${op} ${cleanOther[0].value} /* align literal/parameter type to column */`,
         role: op === "=" ? "EQUALITY" : "RANGE",
@@ -1646,9 +2043,12 @@ function buildSargableRewrite(
   // 6. DATE_TRUNC
   if (wrapped.kind === "DATE_TRUNC") {
     if (op === "=" && cleanOther.length === 1 && cleanOther[0].type === "string") {
-      const v = cleanOther[0].value.slice(0, 10);
+      const rawVal = cleanOther[0].value.trim();
+      const timeSuffixRe = /(?:[T ]00:00:00(?:\.0+)?(?:Z|[+-]00:?00)?)?$/i;
       if (wrapped.truncUnit === "day") {
-        const nextDay = addOneDayIso(v);
+        const m = new RegExp(`^(\\d{4}-\\d{2}-\\d{2})${timeSuffixRe.source}`, "i").exec(rawVal);
+        const v = m ? m[1] : "";
+        const nextDay = v ? addOneDayIso(v) : null;
         if (nextDay) {
           return {
             rewriteText: maybeWrap(`${colText} >= '${v}' AND ${colText} < '${nextDay}'`),
@@ -1658,7 +2058,8 @@ function buildSargableRewrite(
         }
       }
       if (wrapped.truncUnit === "month") {
-        const mr = addOneMonthIso(v.slice(0, 7));
+        const m = new RegExp(`^(\\d{4}-\\d{2})(?:-01${timeSuffixRe.source})?$`, "i").exec(rawVal);
+        const mr = m ? addOneMonthIso(m[1]) : null;
         if (mr) {
           return {
             rewriteText: maybeWrap(`${colText} >= '${mr.start}' AND ${colText} < '${mr.end}'`),
@@ -1667,19 +2068,24 @@ function buildSargableRewrite(
           };
         }
       }
-      if (wrapped.truncUnit === "year" && /^\d{4}/.test(v)) {
-        const y = Number(v.slice(0, 4));
-        return {
-          rewriteText: maybeWrap(`${colText} >= '${y}-01-01' AND ${colText} < '${y + 1}-01-01'`),
-          role: "RANGE",
-          note: `Rewrote DATE_TRUNC('year', ${colText}) to half-open year range.`,
-        };
+      if (wrapped.truncUnit === "year") {
+        const m = new RegExp(`^(\\d{4})(?:-01-01${timeSuffixRe.source})?$`, "i").exec(rawVal);
+        if (m) {
+          const y = Number(m[1]);
+          if (y >= 1000 && y < 9999) {
+            return {
+              rewriteText: maybeWrap(`${colText} >= '${y}-01-01' AND ${colText} < '${y + 1}-01-01'`),
+              role: "RANGE",
+              note: `Rewrote DATE_TRUNC('year', ${colText}) to half-open year range.`,
+            };
+          }
+        }
       }
     }
     return {
       rewriteText: "",
       role: "RANGE",
-      note: `Replace DATE_TRUNC(..., ${colText}) with >= period_start AND < next_period_start.`,
+      note: `Replace DATE_TRUNC(..., ${colText}) with >= period_start AND < next_period_start (only valid when comparing against period boundaries).`,
     };
   }
 
@@ -1755,16 +2161,22 @@ function buildSargableRewrite(
     }
 
     const constRaw = wrapped.arithmeticConstTokens.map((t) => t.raw).join(" ").trim();
+    const isAlreadyParenWrapped =
+      wrapped.arithmeticConstTokens.length >= 2 &&
+      wrapped.arithmeticConstTokens[0].raw === "(" &&
+      findMatchingParen(wrapped.arithmeticConstTokens, 0) === wrapped.arithmeticConstTokens.length - 1;
+    const groupedConst =
+      wrapped.arithmeticConstTokens.length > 1 && !isAlreadyParenWrapped ? `(${constRaw})` : constRaw;
     if (aOp === "+") {
       return {
-        rewriteText: `${colText} ${op} ${otherText} - ${constRaw}`,
+        rewriteText: `${colText} ${op} ${otherText} - ${groupedConst}`,
         role,
         note: `Moved arithmetic (+ ${constRaw}) to the right-hand side so ${colText} remains bare for index seeking.`,
       };
     }
     if (aOp === "-") {
       return {
-        rewriteText: `${colText} ${op} ${otherText} + ${constRaw}`,
+        rewriteText: `${colText} ${op} ${otherText} + ${groupedConst}`,
         role,
         note: `Moved arithmetic (- ${constRaw}) to the right-hand side so ${colText} remains bare for index seeking.`,
       };
@@ -1772,7 +2184,7 @@ function buildSargableRewrite(
     if (aOp === "*" && kNum !== 0) {
       const newOp = kNum !== null && kNum < 0 ? flipOp(op) : op;
       return {
-        rewriteText: `${colText} ${newOp} (${otherText}) / ${constRaw}`,
+        rewriteText: `${colText} ${newOp} (${otherText}) / ${groupedConst}`,
         role,
         note: `Moved multiplication (* ${constRaw}) to the right-hand side so ${colText} remains SARGable.`,
       };
@@ -1780,9 +2192,9 @@ function buildSargableRewrite(
     if (aOp === "/") {
       const newOp = kNum !== null && kNum < 0 ? flipOp(op) : op;
       return {
-        rewriteText: `${colText} ${newOp} (${otherText}) * ${constRaw}`,
+        rewriteText: `${colText} ${newOp} (${otherText}) * ${groupedConst}`,
         role,
-        note: `Moved division (/ ${constRaw}) to the right-hand side so ${colText} remains SARGable.`,
+        note: `Moved division (/ ${constRaw}) to the right-hand side so ${colText} remains SARGable (verify integer truncation semantics if column is integer).`,
       };
     }
   }
@@ -1803,8 +2215,20 @@ function buildSargableRewrite(
   };
 }
 
+function stripLikeEscapeClause(rhsTokens: SqlToken[]): SqlToken[] {
+  let depth = 0;
+  for (let i = 0; i < rhsTokens.length; i++) {
+    if (rhsTokens[i].raw === "(") depth++;
+    else if (rhsTokens[i].raw === ")") depth = Math.max(0, depth - 1);
+    else if (depth === 0 && rhsTokens[i].upper === "ESCAPE") {
+      return rhsTokens.slice(0, i);
+    }
+  }
+  return rhsTokens;
+}
+
 function isLeadingWildcardPattern(rhsTokens: SqlToken[]): boolean {
-  const clean = stripOuterParens(rhsTokens);
+  const clean = stripOuterParens(stripLikeEscapeClause(rhsTokens));
   if (clean.length === 0) return false;
   if (clean[0].type === "string") {
     return clean[0].value.startsWith("%") || clean[0].value.startsWith("_");
@@ -1813,12 +2237,48 @@ function isLeadingWildcardPattern(rhsTokens: SqlToken[]): boolean {
 }
 
 function isTrailingWildcardPattern(rhsTokens: SqlToken[]): boolean {
-  const clean = stripOuterParens(rhsTokens);
+  const clean = stripOuterParens(stripLikeEscapeClause(rhsTokens));
   if (clean.length === 1 && clean[0].type === "string") {
     const v = clean[0].value;
     return !v.startsWith("%") && !v.startsWith("_") && (v.endsWith("%") || v.endsWith("_"));
   }
   return false;
+}
+
+function extractCaseWhenConditions(tokens: SqlToken[]): SqlToken[][] {
+  const conditions: SqlToken[][] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    if (tokens[i].upper !== "CASE") continue;
+    // Only extract boolean conditions for searched CASE (`CASE WHEN <cond> THEN ...`)
+    if (tokens[i + 1]?.upper !== "WHEN") continue;
+    let caseDepth = 1;
+    let parenDepth = 0;
+    let whenStart = -1;
+    let j = i + 1;
+    while (j < tokens.length && caseDepth > 0) {
+      const t = tokens[j];
+      if (t.raw === "(") parenDepth++;
+      else if (t.raw === ")") parenDepth = Math.max(0, parenDepth - 1);
+      else if (parenDepth === 0) {
+        if (t.upper === "CASE") {
+          caseDepth++;
+        } else if (t.upper === "END") {
+          caseDepth--;
+        } else if (caseDepth === 1) {
+          if (t.upper === "WHEN") {
+            whenStart = j + 1;
+          } else if (t.upper === "THEN" && whenStart !== -1) {
+            if (j > whenStart) {
+              conditions.push(tokens.slice(whenStart, j));
+            }
+            whenStart = -1;
+          }
+        }
+      }
+      j++;
+    }
+  }
+  return conditions;
 }
 
 /**
@@ -1831,467 +2291,557 @@ function analyzePredicateList(
   isJoinOn: boolean,
   analyzeSubqueryFn: (subTokens: SqlToken[], parentScope: ScopeContext) => void
 ): void {
-  const segments = splitBooleanClause(predTokens);
-  const orColumnGroups = new Set<string>();
-  let hasOr = false;
-  const orSegmentStart = segments[0]?.tokens[0]?.start ?? 0;
-  const orSegmentEnd =
-    segments[segments.length - 1]?.tokens[segments[segments.length - 1].tokens.length - 1]?.end ?? 0;
+  const initialParenMap = buildParenMap(predTokens);
+  const queue: Array<{
+    tokens: SqlToken[];
+    parenMap: Int32Array;
+    start: number;
+    end: number;
+    disjointGroup?: string;
+  }> = [
+    {
+      tokens: predTokens,
+      parenMap: initialParenMap,
+      start: 0,
+      end: predTokens.length,
+    },
+  ];
 
-  // Track YEAR(col) and MONTH(col) within the same pure-AND chain for combined YYYY-MM-01 rewrite
-  const hasAnyOrAtLevel = segments.some((s) => s.connector === "OR");
-  const ymCandidates: YearMonthCandidate[] = [];
+  let qHead = 0;
+  while (qHead < queue.length) {
+    const item = queue[qHead++];
+    const segments = splitBooleanClauseRange(item.tokens, item.parenMap, item.start, item.end);
+    const orColumnGroups = new Set<string>();
+    let hasOr = false;
+    const firstSeg = segments[0];
+    const lastSeg = segments[segments.length - 1];
+    const orSegmentStart =
+      firstSeg && firstSeg.start < firstSeg.end ? item.tokens[firstSeg.start]?.start ?? 0 : 0;
+    const orSegmentEnd =
+      lastSeg && lastSeg.start < lastSeg.end ? item.tokens[lastSeg.end - 1]?.end ?? 0 : 0;
 
-  for (let segIdx = 0; segIdx < segments.length; segIdx++) {
-    const seg = segments[segIdx];
-    const tokSlice = stripOuterParens(seg.tokens);
-    if (tokSlice.length === 0) continue;
+    // Track YEAR(col) and MONTH(col) within the same pure-AND chain for combined YYYY-MM-01 rewrite
+    const hasAnyOrAtLevel = segments.some((s) => s.connector === "OR");
+    const ymCandidates: YearMonthCandidate[] = [];
 
-    if (seg.connector === "OR") hasOr = true;
-
-    // Collect distinct columns across OR segments (at this boolean level)
     if (hasAnyOrAtLevel) {
-      const cols = extractColumnRefsFromExpr(tokSlice);
-      if (cols.length === 1) {
-        orColumnGroups.add(cols[0].raw.toLowerCase());
-      } else if (cols.length > 1) {
-        orColumnGroups.add(`__multi_${segIdx}`);
+      for (let segIdx = 0; segIdx < segments.length; segIdx++) {
+        const sr = stripOuterParensRange(
+          item.tokens,
+          item.parenMap,
+          segments[segIdx].start,
+          segments[segIdx].end
+        );
+        if (sr.start >= sr.end) continue;
+        const cols = extractColumnRefsFromExpr(item.tokens.slice(sr.start, sr.end));
+        if (cols.length === 1) {
+          orColumnGroups.add(cols[0].raw.toLowerCase());
+        } else if (cols.length > 1) {
+          orColumnGroups.add(`__multi_${segIdx}`);
+        }
       }
     }
 
-    // If stripping outer parens reveals nested AND/OR (e.g. `(a = 1 OR b = 2)`), recurse
-    const subSplits = splitBooleanClause(tokSlice);
-    if (subSplits.length > 1) {
-      analyzePredicateList(tokSlice, ctx, scope, isJoinOn, analyzeSubqueryFn);
-      continue;
-    }
+    const isDisjointOrLevel = hasAnyOrAtLevel && orColumnGroups.size > 1;
 
-    // Handle leading `NOT`
-    let work = tokSlice;
-    let leadingNot = false;
-    if (work[0]?.upper === "NOT") {
-      leadingNot = true;
-      work = stripOuterParens(work.slice(1));
-      const innerSplits = splitBooleanClause(work);
-      if (innerSplits.length > 1) {
-        analyzePredicateList(work, ctx, scope, isJoinOn, analyzeSubqueryFn);
+    for (let segIdx = 0; segIdx < segments.length; segIdx++) {
+      const seg = segments[segIdx];
+      const stripped = stripOuterParensRange(item.tokens, item.parenMap, seg.start, seg.end);
+      if (stripped.start >= stripped.end) continue;
+
+      if (seg.connector === "OR") hasOr = true;
+
+      const branchDisjointGroup = isDisjointOrLevel
+        ? `or_${orSegmentStart}_${segIdx}`
+        : item.disjointGroup;
+
+      // If stripping outer parens reveals nested AND/OR (e.g. `(a = 1 OR b = 2)`), enqueue iteratively
+      const subSplits = splitBooleanClauseRange(
+        item.tokens,
+        item.parenMap,
+        stripped.start,
+        stripped.end
+      );
+      if (subSplits.length > 1) {
+        queue.push({
+          tokens: item.tokens,
+          parenMap: item.parenMap,
+          start: stripped.start,
+          end: stripped.end,
+          disjointGroup: branchDisjointGroup,
+        });
         continue;
       }
-    }
 
-    if (work.length === 0) continue;
-
-    // 1. EXISTS (SELECT ...)
-    if (work[0].upper === "EXISTS" && work[1]?.raw === "(") {
-      const closeIdx = findMatchingParen(work, 1);
-      analyzeSubqueryFn(work.slice(2, closeIdx), scope);
-      continue;
-    }
-
-    const rawFragment = ctx.query.slice(work[0].start, work[work.length - 1].end).trim();
-
-    // 2. Look for top-level IN / NOT IN
-    let inIdx = -1;
-    let isNotIn = false;
-    let depth = 0;
-    for (let i = 0; i < work.length; i++) {
-      if (work[i].raw === "(") depth++;
-      else if (work[i].raw === ")") depth--;
-      else if (depth === 0) {
-        if (work[i].upper === "NOT" && work[i + 1]?.upper === "IN") {
-          inIdx = i + 1;
-          isNotIn = true;
-          break;
-        }
-        if (work[i].upper === "IN") {
-          inIdx = i;
-          isNotIn = leadingNot;
-          break;
-        }
-      }
-    }
-
-    if (inIdx > 0 && work[inIdx + 1]?.raw === "(") {
-      const lhsTokens = work.slice(0, isNotIn && !leadingNot ? inIdx - 1 : inIdx);
-      const closeParen = findMatchingParen(work, inIdx + 1);
-      const innerList = work.slice(inIdx + 2, closeParen);
-
-      const wrappedLhs = analyzeWrappedExpr(lhsTokens);
-      if (wrappedLhs) {
-        addIssue(ctx, {
-          severity: "CRITICAL",
-          category: "NON_SARGABLE_PREDICATE",
-          title: `Non-SARGable ${wrappedLhs.funcName}() inside IN predicate`,
-          fragment: rawFragment,
-          impact: "Wrapping a filtered column in a function before IN (...) prevents an index seek and forces a scan.",
-          fixExplanation: `Remove ${wrappedLhs.funcName}() from ${wrappedLhs.col.raw} and normalize the IN list values instead.`,
-        });
-      } else {
-        const lhsCol = parsePureColumnRef(lhsTokens);
-        if (lhsCol && !isNotIn) {
-          recordColumnUsage(ctx, scope, lhsCol, "EQUALITY", undefined, rawFragment);
-        }
-      }
-
-      if (innerList[0]?.upper === "SELECT" || innerList[0]?.upper === "WITH") {
-        // Analyze subquery first so any inner predicate rewrites can be folded into NOT EXISTS
-        analyzeSubqueryFn(innerList, scope);
-
-        if (isNotIn) {
-          addIssue(ctx, {
-            severity: "CRITICAL",
-            category: "SUBQUERY_OR_NOT_IN_RISK",
-            title: "NOT IN (SELECT ...) NULL-trap and anti-join risk",
-            fragment: rawFragment,
-            impact:
-              "If the subquery returns even a single NULL, NOT IN evaluates to UNKNOWN and silently returns 0 rows. It also frequently blocks efficient anti-join execution.",
-            fixExplanation:
-              "Rewrite using NOT EXISTS (SELECT 1 FROM ... WHERE inner.col = outer.col) or LEFT JOIN ... WHERE inner.key IS NULL.",
+      // Handle leading `NOT`
+      let workStart = stripped.start;
+      let workEnd = stripped.end;
+      let leadingNot = false;
+      if (workStart < workEnd && item.tokens[workStart]?.upper === "NOT") {
+        leadingNot = true;
+        const afterNot = stripOuterParensRange(item.tokens, item.parenMap, workStart + 1, workEnd);
+        const innerSplits = splitBooleanClauseRange(
+          item.tokens,
+          item.parenMap,
+          afterNot.start,
+          afterNot.end
+        );
+        if (innerSplits.length > 1) {
+          queue.push({
+            tokens: item.tokens,
+            parenMap: item.parenMap,
+            start: afterNot.start,
+            end: afterNot.end,
+            disjointGroup: branchDisjointGroup,
           });
+          continue;
+        }
+        workStart = afterNot.start;
+        workEnd = afterNot.end;
+      }
 
-          const rewrite = tryRewriteNotInToNotExists(
-            ctx,
-            scope,
-            lhsTokens,
-            innerList,
-            work[0].start,
-            work[closeParen].end
-          );
-          if (rewrite) {
-            ctx.replacements.push(rewrite);
+      if (workStart >= workEnd) continue;
+
+      const tokSlice = item.tokens.slice(stripped.start, stripped.end);
+      const work = leadingNot ? item.tokens.slice(workStart, workEnd) : tokSlice;
+
+      // Extract any searched CASE WHEN <cond> THEN ... predicates inside this atom
+      if (work.some((t) => t.upper === "CASE")) {
+        const caseConds = extractCaseWhenConditions(work);
+        for (const cc of caseConds) {
+          queue.push({
+            tokens: cc,
+            parenMap: buildParenMap(cc),
+            start: 0,
+            end: cc.length,
+            disjointGroup: branchDisjointGroup,
+          });
+        }
+      }
+
+      // 1. EXISTS (SELECT ...)
+      if (work[0].upper === "EXISTS" && work[1]?.raw === "(") {
+        const closeIdx = findMatchingParen(work, 1);
+        analyzeSubqueryFn(work.slice(2, closeIdx), scope);
+        continue;
+      }
+
+      const rawFragment = ctx.query.slice(work[0].start, work[work.length - 1].end).trim();
+      const replaceStart = leadingNot ? tokSlice[0].start : work[0].start;
+      const replaceEnd = leadingNot ? tokSlice[tokSlice.length - 1].end : work[work.length - 1].end;
+
+      // 2. Look for top-level IN / NOT IN
+      let inIdx = -1;
+      let isNotIn = false;
+      let depth = 0;
+      for (let i = 0; i < work.length; i++) {
+        if (work[i].raw === "(") depth++;
+        else if (work[i].raw === ")") depth--;
+        else if (depth === 0) {
+          if (work[i].upper === "NOT" && work[i + 1]?.upper === "IN") {
+            inIdx = i + 1;
+            isNotIn = true;
+            break;
+          }
+          if (work[i].upper === "IN") {
+            inIdx = i;
+            isNotIn = leadingNot;
+            break;
           }
         }
       }
-      continue;
-    }
 
-    // 3. Look for top-level LIKE / ILIKE / NOT LIKE / NOT ILIKE
-    let likeIdx = -1;
-    let isNotLike = false;
-    depth = 0;
-    for (let i = 0; i < work.length; i++) {
-      if (work[i].raw === "(") depth++;
-      else if (work[i].raw === ")") depth--;
-      else if (depth === 0) {
-        if (work[i].upper === "NOT" && (work[i + 1]?.upper === "LIKE" || work[i + 1]?.upper === "ILIKE")) {
-          likeIdx = i + 1;
-          isNotLike = true;
-          break;
-        }
-        if (work[i].upper === "LIKE" || work[i].upper === "ILIKE") {
-          likeIdx = i;
-          isNotLike = leadingNot;
-          break;
-        }
-      }
-    }
+      if (inIdx > 0 && work[inIdx + 1]?.raw === "(") {
+        const lhsTokens = work.slice(0, isNotIn && !leadingNot ? inIdx - 1 : inIdx);
+        const closeParen = findMatchingParen(work, inIdx + 1);
+        const innerList = work.slice(inIdx + 2, closeParen);
 
-    if (likeIdx > 0) {
-      const lhsTokens = work.slice(0, isNotLike && !leadingNot ? likeIdx - 1 : likeIdx);
-      const rhsTokens = work.slice(likeIdx + 1);
-      const wrappedLhs = analyzeWrappedExpr(lhsTokens);
-      const lhsCol = wrappedLhs?.col ?? parsePureColumnRef(lhsTokens);
-      const leadingWild = isLeadingWildcardPattern(rhsTokens);
-
-      if (wrappedLhs) {
-        const likeOp = work[likeIdx].upper;
-        const msg =
-          ctx.dialect === "postgres" && likeOp === "LIKE" && wrappedLhs.kind === "UPPER_LOWER"
-            ? `${lhsCol?.raw ?? "col"} ILIKE ${ctx.query.slice(rhsTokens[0].start, rhsTokens[rhsTokens.length - 1].end).trim()}`
-            : wrappedLhs.kind === "UPPER_LOWER" && lhsCol
-            ? `${lhsCol.raw} ${likeOp} ${ctx.query.slice(rhsTokens[0].start, rhsTokens[rhsTokens.length - 1].end).trim()}`
-            : "";
-
-        addIssue(ctx, {
-          severity: "CRITICAL",
-          category: "NON_SARGABLE_PREDICATE",
-          title: `Non-SARGable ${wrappedLhs.funcName}() combined with ${likeOp}`,
-          fragment: rawFragment,
-          impact: `Applying ${wrappedLhs.funcName}() to ${wrappedLhs.col.raw} disables standard B-Tree prefix index seeks.`,
-          fixExplanation:
-            ctx.dialect === "postgres"
-              ? "Remove LOWER()/UPPER() and use ILIKE with a GIN pg_trgm index, or index LOWER(col) with text_pattern_ops."
-              : "Remove LOWER()/UPPER() and rely on case-insensitive (CI) collation or Full-Text search.",
-        });
-
-        if (msg && !leadingWild) {
-          ctx.replacements.push({
-            start: work[0].start,
-            end: work[work.length - 1].end,
-            replacement: msg,
+        const wrappedLhs = analyzeWrappedExpr(lhsTokens);
+        if (wrappedLhs) {
+          addIssue(ctx, {
+            severity: "CRITICAL",
+            category: "NON_SARGABLE_PREDICATE",
+            title: `Non-SARGable ${wrappedLhs.funcName}() inside IN predicate`,
+            fragment: rawFragment,
+            impact: "Wrapping a filtered column in a function before IN (...) prevents an index seek and forces a scan.",
+            fixExplanation: `Remove ${wrappedLhs.funcName}() from ${wrappedLhs.col.raw} and normalize the IN list values instead.`,
           });
+        } else {
+          const lhsCol = parsePureColumnRef(lhsTokens);
+          if (lhsCol && !isNotIn) {
+            recordColumnUsage(ctx, scope, lhsCol, "EQUALITY", undefined, rawFragment, branchDisjointGroup);
+          }
+        }
+
+        if (innerList[0]?.upper === "SELECT" || innerList[0]?.upper === "WITH") {
+          // Analyze subquery first so any inner predicate rewrites can be folded into NOT EXISTS
+          analyzeSubqueryFn(innerList, scope);
+
+          if (isNotIn) {
+            const issueFrag = leadingNot
+              ? ctx.query.slice(tokSlice[0].start, tokSlice[tokSlice.length - 1].end).trim()
+              : rawFragment;
+            addIssue(ctx, {
+              severity: "CRITICAL",
+              category: "SUBQUERY_OR_NOT_IN_RISK",
+              title: "NOT IN (SELECT ...) NULL-trap and anti-join risk",
+              fragment: issueFrag,
+              impact:
+                "If the subquery returns even a single NULL, NOT IN evaluates to UNKNOWN and silently returns 0 rows. It also frequently blocks efficient anti-join execution.",
+              fixExplanation:
+                "Rewrite using NOT EXISTS (SELECT 1 FROM ... WHERE inner.col = outer.col) or LEFT JOIN ... WHERE inner.key IS NULL.",
+            });
+
+            const notInEnd = leadingNot ? tokSlice[tokSlice.length - 1].end : work[closeParen].end;
+            const rewrite = tryRewriteNotInToNotExists(
+              ctx,
+              scope,
+              lhsTokens,
+              innerList,
+              replaceStart,
+              notInEnd
+            );
+            if (rewrite) {
+              ctx.replacements.push(rewrite);
+            }
+          }
+        }
+        continue;
+      }
+
+      // 3. Look for top-level LIKE / ILIKE / NOT LIKE / NOT ILIKE
+      let likeIdx = -1;
+      let isNotLike = false;
+      depth = 0;
+      for (let i = 0; i < work.length; i++) {
+        if (work[i].raw === "(") depth++;
+        else if (work[i].raw === ")") depth--;
+        else if (depth === 0) {
+          if (work[i].upper === "NOT" && (work[i + 1]?.upper === "LIKE" || work[i + 1]?.upper === "ILIKE")) {
+            likeIdx = i + 1;
+            isNotLike = true;
+            break;
+          }
+          if (work[i].upper === "LIKE" || work[i].upper === "ILIKE") {
+            likeIdx = i;
+            isNotLike = leadingNot;
+            break;
+          }
         }
       }
 
-      if (leadingWild) {
-        addIssue(ctx, {
-          severity: "HIGH",
-          category: "LEADING_WILDCARD_LIKE",
-          title: `Leading wildcard ${work[likeIdx].upper} disables B-Tree index seek`,
-          fragment: rawFragment,
-          impact:
-            "A leading '%' or '_' wildcard forces a full table or index scan (O(N) row evaluation) because B-Tree indexes only order by string prefix.",
-          fixExplanation:
-            "In PostgreSQL, create a GIN trigram index (pg_trgm) which accelerates '%term%' LIKE/ILIKE queries. In SQL Server, use a Full-Text Index with CONTAINS() / FREETEXT().",
-        });
-        if (lhsCol) {
-          recordColumnUsage(ctx, scope, lhsCol, "GIN_TRGM", undefined, rawFragment);
-        }
-      } else if (lhsCol && isTrailingWildcardPattern(rhsTokens) && !isNotLike) {
-        recordColumnUsage(ctx, scope, lhsCol, "RANGE", undefined, rawFragment);
-      }
-      continue;
-    }
+      if (likeIdx > 0 && likeIdx + 1 < work.length) {
+        const lhsTokens = work.slice(0, isNotLike && !leadingNot ? likeIdx - 1 : likeIdx);
+        const rhsTokens = work.slice(likeIdx + 1);
+        const wrappedLhs = analyzeWrappedExpr(lhsTokens);
+        const lhsCol = wrappedLhs?.col ?? parsePureColumnRef(lhsTokens);
+        const leadingWild = isLeadingWildcardPattern(rhsTokens);
 
-    // 4. Look for top-level BETWEEN
-    let betweenIdx = -1;
-    depth = 0;
-    for (let i = 0; i < work.length; i++) {
-      if (work[i].raw === "(") depth++;
-      else if (work[i].raw === ")") depth--;
-      else if (depth === 0 && work[i].upper === "BETWEEN") {
-        betweenIdx = i;
-        break;
-      }
-    }
+        if (wrappedLhs) {
+          const likeOp = work[likeIdx].upper;
+          const notPrefix = isNotLike ? "NOT " : "";
+          const rhsRaw = ctx.query.slice(rhsTokens[0].start, rhsTokens[rhsTokens.length - 1].end).trim();
+          const msg =
+            ctx.dialect === "postgres" && likeOp === "LIKE" && wrappedLhs.kind === "UPPER_LOWER"
+              ? `${lhsCol?.raw ?? "col"} ${notPrefix}ILIKE ${rhsRaw}`
+              : wrappedLhs.kind === "UPPER_LOWER" && lhsCol
+              ? `${lhsCol.raw} ${notPrefix}${likeOp} ${rhsRaw}`
+              : "";
 
-    if (betweenIdx > 0) {
-      const lhsTokens =
-        work[betweenIdx - 1]?.upper === "NOT" ? work.slice(0, betweenIdx - 1) : work.slice(0, betweenIdx);
-      const wrappedLhs = analyzeWrappedExpr(lhsTokens);
-      if (wrappedLhs) {
-        addIssue(ctx, {
-          severity: "CRITICAL",
-          category: "NON_SARGABLE_PREDICATE",
-          title: `Non-SARGable ${wrappedLhs.funcName}() inside BETWEEN predicate`,
-          fragment: rawFragment,
-          impact: `Wrapping ${wrappedLhs.col.raw} in ${wrappedLhs.funcName}() prevents B-Tree range seeks.`,
-          fixExplanation: `Compare ${wrappedLhs.col.raw} directly using half-open range bounds (>= start AND < end).`,
-        });
-        recordColumnUsage(ctx, scope, wrappedLhs.col, "RANGE", undefined, rawFragment);
-      } else {
-        const lhsCol = parsePureColumnRef(lhsTokens);
-        if (lhsCol) {
-          recordColumnUsage(ctx, scope, lhsCol, "RANGE", undefined, rawFragment);
-        }
-      }
-      continue;
-    }
+          addIssue(ctx, {
+            severity: "CRITICAL",
+            category: "NON_SARGABLE_PREDICATE",
+            title: `Non-SARGable ${wrappedLhs.funcName}() combined with ${likeOp}`,
+            fragment: rawFragment,
+            impact: `Applying ${wrappedLhs.funcName}() to ${wrappedLhs.col.raw} disables standard B-Tree prefix index seeks.`,
+            fixExplanation:
+              ctx.dialect === "postgres"
+                ? "Remove LOWER()/UPPER() and use ILIKE with a GIN pg_trgm index, or index LOWER(col) with text_pattern_ops."
+                : "Remove LOWER()/UPPER() and rely on case-insensitive (CI) collation or Full-Text search.",
+          });
 
-    // 5. Look for IS [NOT] NULL
-    let isNullIdx = -1;
-    depth = 0;
-    for (let i = 0; i < work.length; i++) {
-      if (work[i].raw === "(") depth++;
-      else if (work[i].raw === ")") depth--;
-      else if (depth === 0 && work[i].upper === "IS") {
-        isNullIdx = i;
-        break;
-      }
-    }
-    if (isNullIdx > 0) {
-      const lhsTokens = work.slice(0, isNullIdx);
-      const isNotNull = work[isNullIdx + 1]?.upper === "NOT";
-      const wrappedLhs = analyzeWrappedExpr(lhsTokens);
-      if (wrappedLhs) {
-        addIssue(ctx, {
-          severity: "CRITICAL",
-          category: "NON_SARGABLE_PREDICATE",
-          title: `Non-SARGable ${wrappedLhs.funcName}() with IS ${isNotNull ? "NOT " : ""}NULL`,
-          fragment: rawFragment,
-          impact: `Wrapping ${wrappedLhs.col.raw} prevents index lookup for NULL checks.`,
-          fixExplanation: `Check ${wrappedLhs.col.raw} IS ${isNotNull ? "NOT " : ""}NULL directly (or add a partial/filtered index).`,
-        });
-      } else {
-        const lhsCol = parsePureColumnRef(lhsTokens);
-        if (lhsCol) {
-          recordColumnUsage(ctx, scope, lhsCol, isNotNull ? "RANGE" : "EQUALITY", undefined, rawFragment);
-        }
-      }
-      continue;
-    }
-
-    // 6. Standard comparison: <lhs> <op> <rhs>
-    let opIdx = -1;
-    depth = 0;
-    for (let i = 0; i < work.length; i++) {
-      if (work[i].raw === "(") depth++;
-      else if (work[i].raw === ")") depth--;
-      else if (depth === 0 && COMPARISON_OPS.has(work[i].raw)) {
-        opIdx = i;
-        break;
-      }
-    }
-
-    if (opIdx > 0 && opIdx < work.length - 1) {
-      const lhsTokens = work.slice(0, opIdx);
-      const op = work[opIdx].raw;
-      const rhsTokens = work.slice(opIdx + 1);
-
-      // Recurse into scalar subquery on RHS if present: `col = (SELECT ...)`
-      const rhsClean = stripOuterParens(rhsTokens);
-      if (rhsClean[0]?.upper === "SELECT" || rhsClean[0]?.upper === "WITH") {
-        analyzeSubqueryFn(rhsClean, scope);
-      }
-
-      const lhsCol = parsePureColumnRef(lhsTokens);
-      const rhsCol = parsePureColumnRef(rhsTokens);
-      const wrappedLhs = lhsCol ? null : analyzeWrappedExpr(lhsTokens);
-      const wrappedRhs = rhsCol ? null : analyzeWrappedExpr(rhsTokens);
-
-      // Check for Non-SARGable predicate on either side
-      if (wrappedLhs || wrappedRhs) {
-        const primaryWrapped = wrappedLhs ?? wrappedRhs!;
-        const effectiveOp = wrappedLhs ? op : flipOp(op);
-        const otherSide = wrappedLhs ? rhsTokens : lhsTokens;
-
-        // Track YEAR + MONTH combination candidates when in pure-AND context
-        if (
-          !hasAnyOrAtLevel &&
-          effectiveOp === "=" &&
-          (primaryWrapped.kind === "YEAR" ||
-            primaryWrapped.kind === "DATEPART_YEAR" ||
-            primaryWrapped.kind === "EXTRACT_YEAR" ||
-            primaryWrapped.kind === "MONTH" ||
-            primaryWrapped.kind === "DATEPART_MONTH" ||
-            primaryWrapped.kind === "EXTRACT_MONTH")
-        ) {
-          const val = parseNumericToken(stripOuterParens(otherSide));
-          if (val !== null) {
-            ymCandidates.push({
-              kind:
-                primaryWrapped.kind === "YEAR" ||
-                primaryWrapped.kind === "DATEPART_YEAR" ||
-                primaryWrapped.kind === "EXTRACT_YEAR"
-                  ? "YEAR"
-                  : "MONTH",
-              col: primaryWrapped.col,
-              value: val,
-              predStart: work[0].start,
-              predEnd: work[work.length - 1].end,
-              precedingAndStart: seg.connectorTok?.start,
-              followingAndEnd: segments[segIdx + 1]?.connectorTok?.end,
+          if (msg && !leadingWild) {
+            ctx.replacements.push({
+              start: replaceStart,
+              end: replaceEnd,
+              replacement: msg,
             });
           }
         }
 
-        const rewriteInfo = buildSargableRewrite(
-          primaryWrapped,
-          effectiveOp,
-          otherSide,
-          ctx.query,
-          ctx.dialect,
-          hasAnyOrAtLevel
-        );
-
-        const issueTitle =
-          primaryWrapped.kind === "ARITHMETIC"
-            ? `Non-SARGable arithmetic on column ${primaryWrapped.col.raw}`
-            : primaryWrapped.funcName === "::"
-            ? `Non-SARGable type cast (::) on ${primaryWrapped.col.raw}`
-            : `Non-SARGable predicate: ${primaryWrapped.funcName}(${primaryWrapped.col.raw})`;
-
-        addIssue(ctx, {
-          severity: "CRITICAL",
-          category: "NON_SARGABLE_PREDICATE",
-          title: issueTitle,
-          fragment: rawFragment,
-          impact: `Applying ${primaryWrapped.funcName === "::" ? "type casting" : primaryWrapped.kind === "ARITHMETIC" ? "arithmetic" : `${primaryWrapped.funcName}()`} directly to ${primaryWrapped.col.raw} prevents B-Tree index seeks and forces full index/table scans.`,
-          fixExplanation:
-            rewriteInfo?.note ??
-            `Rewrite predicate so ${primaryWrapped.col.raw} appears unmodified on one side of the comparison.`,
-        });
-
-        if (rewriteInfo?.rewriteText) {
-          ctx.replacements.push({
-            start: work[0].start,
-            end: work[work.length - 1].end,
-            replacement: rewriteInfo.rewriteText,
+        if (leadingWild) {
+          addIssue(ctx, {
+            severity: "HIGH",
+            category: "LEADING_WILDCARD_LIKE",
+            title: `Leading wildcard ${work[likeIdx].upper} disables B-Tree index seek`,
+            fragment: rawFragment,
+            impact:
+              "A leading '%' or '_' wildcard forces a full table or index scan (O(N) row evaluation) because B-Tree indexes only order by string prefix.",
+            fixExplanation:
+              "In PostgreSQL, create a GIN trigram index (pg_trgm) which accelerates '%term%' LIKE/ILIKE queries. In SQL Server, use a Full-Text Index with CONTAINS() / FREETEXT().",
           });
-        }
-
-        // Still record the unwrapped column usage so indexes are recommended for the rewritten SARGable query!
-        const role = isJoinOn && (wrappedRhs || rhsCol) ? "JOIN" : rewriteInfo?.role ?? (effectiveOp === "=" ? "EQUALITY" : "RANGE");
-        recordColumnUsage(ctx, scope, primaryWrapped.col, role, undefined, rawFragment);
-        if (rhsCol && wrappedLhs) {
-          recordColumnUsage(ctx, scope, rhsCol, isJoinOn ? "JOIN" : "EQUALITY", undefined, rawFragment);
-        } else if (wrappedRhs && lhsCol) {
-          recordColumnUsage(ctx, scope, lhsCol, isJoinOn ? "JOIN" : "EQUALITY", undefined, rawFragment);
-        } else if (wrappedLhs && wrappedRhs && wrappedLhs.col.raw.toLowerCase() !== wrappedRhs.col.raw.toLowerCase()) {
-          recordColumnUsage(ctx, scope, wrappedRhs.col, isJoinOn ? "JOIN" : "EQUALITY", undefined, rawFragment);
+          if (lhsCol) {
+            recordColumnUsage(ctx, scope, lhsCol, "GIN_TRGM", undefined, rawFragment, branchDisjointGroup);
+          }
+        } else if (lhsCol && isTrailingWildcardPattern(rhsTokens) && !isNotLike) {
+          recordColumnUsage(ctx, scope, lhsCol, "RANGE", undefined, rawFragment, branchDisjointGroup);
         }
         continue;
       }
 
-      // Pure SARGable comparison
-      if (lhsCol && rhsCol) {
-        const lhsTbl = resolveColumnTable(lhsCol, scope, ctx);
-        const rhsTbl = resolveColumnTable(rhsCol, scope, ctx);
-        const isCrossTableJoin = Boolean(lhsTbl && rhsTbl && lhsTbl.key !== rhsTbl.key);
-        const role = (isJoinOn || isCrossTableJoin) && op === "=" ? "JOIN" : op === "=" ? "EQUALITY" : "RANGE";
-        recordColumnUsage(ctx, scope, lhsCol, role, undefined, rawFragment);
-        recordColumnUsage(ctx, scope, rhsCol, role, undefined, rawFragment);
-      } else if (lhsCol) {
-        const role = op === "=" ? "EQUALITY" : "RANGE";
-        recordColumnUsage(ctx, scope, lhsCol, role, undefined, rawFragment);
-      } else if (rhsCol) {
-        const role = op === "=" ? "EQUALITY" : "RANGE";
-        recordColumnUsage(ctx, scope, rhsCol, role, undefined, rawFragment);
+      // 4. Look for top-level BETWEEN
+      let betweenIdx = -1;
+      depth = 0;
+      for (let i = 0; i < work.length; i++) {
+        if (work[i].raw === "(") depth++;
+        else if (work[i].raw === ")") depth--;
+        else if (depth === 0 && work[i].upper === "BETWEEN") {
+          betweenIdx = i;
+          break;
+        }
+      }
+
+      if (betweenIdx > 0) {
+        const lhsTokens =
+          work[betweenIdx - 1]?.upper === "NOT" ? work.slice(0, betweenIdx - 1) : work.slice(0, betweenIdx);
+        const wrappedLhs = analyzeWrappedExpr(lhsTokens);
+        if (wrappedLhs) {
+          addIssue(ctx, {
+            severity: "CRITICAL",
+            category: "NON_SARGABLE_PREDICATE",
+            title: `Non-SARGable ${wrappedLhs.funcName}() inside BETWEEN predicate`,
+            fragment: rawFragment,
+            impact: `Wrapping ${wrappedLhs.col.raw} in ${wrappedLhs.funcName}() prevents B-Tree range seeks.`,
+            fixExplanation: `Compare ${wrappedLhs.col.raw} directly using half-open range bounds (>= start AND < end).`,
+          });
+          recordColumnUsage(ctx, scope, wrappedLhs.col, "RANGE", undefined, rawFragment, branchDisjointGroup);
+        } else {
+          const lhsCol = parsePureColumnRef(lhsTokens);
+          if (lhsCol) {
+            recordColumnUsage(ctx, scope, lhsCol, "RANGE", undefined, rawFragment, branchDisjointGroup);
+          }
+        }
+        continue;
+      }
+
+      // 5. Look for IS [NOT] NULL
+      let isNullIdx = -1;
+      depth = 0;
+      for (let i = 0; i < work.length; i++) {
+        if (work[i].raw === "(") depth++;
+        else if (work[i].raw === ")") depth--;
+        else if (depth === 0 && work[i].upper === "IS") {
+          isNullIdx = i;
+          break;
+        }
+      }
+      if (isNullIdx > 0) {
+        const lhsTokens = work.slice(0, isNullIdx);
+        const isNotNull = work[isNullIdx + 1]?.upper === "NOT";
+        const wrappedLhs = analyzeWrappedExpr(lhsTokens);
+        if (wrappedLhs) {
+          addIssue(ctx, {
+            severity: "CRITICAL",
+            category: "NON_SARGABLE_PREDICATE",
+            title: `Non-SARGable ${wrappedLhs.funcName}() with IS ${isNotNull ? "NOT " : ""}NULL`,
+            fragment: rawFragment,
+            impact: `Wrapping ${wrappedLhs.col.raw} prevents index lookup for NULL checks.`,
+            fixExplanation: `Check ${wrappedLhs.col.raw} IS ${isNotNull ? "NOT " : ""}NULL directly (or add a partial/filtered index).`,
+          });
+        } else {
+          const lhsCol = parsePureColumnRef(lhsTokens);
+          if (lhsCol) {
+            recordColumnUsage(ctx, scope, lhsCol, isNotNull ? "RANGE" : "EQUALITY", undefined, rawFragment, branchDisjointGroup);
+          }
+        }
+        continue;
+      }
+
+      // 6. Standard comparison: <lhs> <op> <rhs>
+      let opIdx = -1;
+      depth = 0;
+      for (let i = 0; i < work.length; i++) {
+        if (work[i].raw === "(") depth++;
+        else if (work[i].raw === ")") depth--;
+        else if (depth === 0 && COMPARISON_OPS.has(work[i].raw)) {
+          opIdx = i;
+          break;
+        }
+      }
+
+      if (opIdx > 0 && opIdx < work.length - 1) {
+        const lhsTokens = work.slice(0, opIdx);
+        const op = work[opIdx].raw;
+        const rhsTokens = work.slice(opIdx + 1);
+
+        // Recurse into scalar subquery on RHS if present: `col = (SELECT ...)`
+        const rhsClean = stripOuterParens(rhsTokens);
+        if (rhsClean[0]?.upper === "SELECT" || rhsClean[0]?.upper === "WITH") {
+          analyzeSubqueryFn(rhsClean, scope);
+        }
+
+        const lhsCol = parsePureColumnRef(lhsTokens);
+        const rhsCol = parsePureColumnRef(rhsTokens);
+        const wrappedLhs = lhsCol ? null : analyzeWrappedExpr(lhsTokens);
+        const wrappedRhs = rhsCol ? null : analyzeWrappedExpr(rhsTokens);
+
+        // Check for Non-SARGable predicate on either side
+        if (wrappedLhs || wrappedRhs) {
+          const primaryWrapped = wrappedLhs ?? wrappedRhs!;
+          const effectiveOp = wrappedLhs ? op : flipOp(op);
+          const otherSide = wrappedLhs ? rhsTokens : lhsTokens;
+
+          // Track YEAR + MONTH combination candidates when in pure-AND context (and not under NOT)
+          if (
+            !hasAnyOrAtLevel &&
+            !leadingNot &&
+            effectiveOp === "=" &&
+            (primaryWrapped.kind === "YEAR" ||
+              primaryWrapped.kind === "DATEPART_YEAR" ||
+              primaryWrapped.kind === "EXTRACT_YEAR" ||
+              primaryWrapped.kind === "MONTH" ||
+              primaryWrapped.kind === "DATEPART_MONTH" ||
+              primaryWrapped.kind === "EXTRACT_MONTH")
+          ) {
+            const val = parseNumericToken(stripOuterParens(otherSide));
+            if (val !== null) {
+              ymCandidates.push({
+                kind:
+                  primaryWrapped.kind === "YEAR" ||
+                  primaryWrapped.kind === "DATEPART_YEAR" ||
+                  primaryWrapped.kind === "EXTRACT_YEAR"
+                    ? "YEAR"
+                    : "MONTH",
+                col: primaryWrapped.col,
+                value: val,
+                predStart: work[0].start,
+                predEnd: work[work.length - 1].end,
+                precedingAndStart: seg.connectorTok?.start,
+                followingAndEnd: segments[segIdx + 1]?.connectorTok?.end,
+              });
+            }
+          }
+
+          const rewriteInfo = buildSargableRewrite(
+            primaryWrapped,
+            effectiveOp,
+            otherSide,
+            ctx.query,
+            ctx.dialect,
+            hasAnyOrAtLevel || leadingNot
+          );
+
+          const issueTitle =
+            primaryWrapped.kind === "ARITHMETIC"
+              ? `Non-SARGable arithmetic on column ${primaryWrapped.col.raw}`
+              : primaryWrapped.funcName === "::"
+              ? `Non-SARGable type cast (::) on ${primaryWrapped.col.raw}`
+              : primaryWrapped.funcName === "||"
+              ? `Non-SARGable string concatenation (||) on ${primaryWrapped.col.raw}`
+              : `Non-SARGable predicate: ${primaryWrapped.funcName}(${primaryWrapped.col.raw})`;
+
+          addIssue(ctx, {
+            severity: "CRITICAL",
+            category: "NON_SARGABLE_PREDICATE",
+            title: issueTitle,
+            fragment: rawFragment,
+            impact: `Applying ${primaryWrapped.funcName === "::" ? "type casting" : primaryWrapped.kind === "ARITHMETIC" ? "arithmetic" : `${primaryWrapped.funcName}()`} directly to ${primaryWrapped.col.raw} prevents B-Tree index seeks and forces full index/table scans.`,
+            fixExplanation:
+              rewriteInfo?.note ??
+              `Rewrite predicate so ${primaryWrapped.col.raw} appears unmodified on one side of the comparison.`,
+          });
+
+          if (rewriteInfo?.rewriteText) {
+            ctx.replacements.push({
+              start: work[0].start,
+              end: work[work.length - 1].end,
+              replacement: rewriteInfo.rewriteText,
+            });
+          }
+
+          // Still record the unwrapped column usage so indexes are recommended for the rewritten SARGable query!
+          const role = isJoinOn && (wrappedRhs || rhsCol) ? "JOIN" : rewriteInfo?.role ?? (effectiveOp === "=" ? "EQUALITY" : "RANGE");
+          recordColumnUsage(ctx, scope, primaryWrapped.col, role, undefined, rawFragment, branchDisjointGroup);
+          if (rhsCol && wrappedLhs) {
+            recordColumnUsage(ctx, scope, rhsCol, isJoinOn ? "JOIN" : "EQUALITY", undefined, rawFragment, branchDisjointGroup);
+          } else if (wrappedRhs && lhsCol) {
+            recordColumnUsage(ctx, scope, lhsCol, isJoinOn ? "JOIN" : "EQUALITY", undefined, rawFragment, branchDisjointGroup);
+          } else if (wrappedLhs && wrappedRhs && wrappedLhs.col.raw.toLowerCase() !== wrappedRhs.col.raw.toLowerCase()) {
+            recordColumnUsage(ctx, scope, wrappedRhs.col, isJoinOn ? "JOIN" : "EQUALITY", undefined, rawFragment, branchDisjointGroup);
+          }
+          continue;
+        }
+
+        // Pure SARGable comparison
+        if (lhsCol && rhsCol) {
+          const lhsTbl = resolveColumnTable(lhsCol, scope, ctx);
+          const rhsTbl = resolveColumnTable(rhsCol, scope, ctx);
+          const isCrossTableJoin = Boolean(lhsTbl && rhsTbl && lhsTbl.key !== rhsTbl.key);
+          const role = (isJoinOn || isCrossTableJoin) && op === "=" ? "JOIN" : op === "=" ? "EQUALITY" : "RANGE";
+          recordColumnUsage(ctx, scope, lhsCol, role, undefined, rawFragment, branchDisjointGroup);
+          recordColumnUsage(ctx, scope, rhsCol, role, undefined, rawFragment, branchDisjointGroup);
+        } else if (lhsCol) {
+          const role = op === "=" ? "EQUALITY" : "RANGE";
+          recordColumnUsage(ctx, scope, lhsCol, role, undefined, rawFragment, branchDisjointGroup);
+        } else if (rhsCol) {
+          const role = op === "=" ? "EQUALITY" : "RANGE";
+          recordColumnUsage(ctx, scope, rhsCol, role, undefined, rawFragment, branchDisjointGroup);
+        }
       }
     }
-  }
 
-  // Combine YEAR(col) = Y AND MONTH(col) = M on the same column if both appeared
-  if (ymCandidates.length >= 2) {
-    const years = ymCandidates.filter((c) => c.kind === "YEAR" && c.value >= 1000 && c.value <= 9999);
-    const months = ymCandidates.filter((c) => c.kind === "MONTH" && c.value >= 1 && c.value <= 12);
-    for (const y of years) {
-      const m = months.find((mc) => mc.col.raw.toLowerCase() === y.col.raw.toLowerCase());
-      if (!m) continue;
-      const ymStr = `${String(y.value).padStart(4, "0")}-${String(m.value).padStart(2, "0")}`;
-      const range = addOneMonthIso(ymStr);
-      if (!range) continue;
+    // Combine YEAR(col) = Y AND MONTH(col) = M on the same column if both appeared
+    if (ymCandidates.length >= 2) {
+      const years = ymCandidates.filter((c) => c.kind === "YEAR" && c.value >= 1000 && c.value <= 9999);
+      const months = ymCandidates.filter((c) => c.kind === "MONTH" && c.value >= 1 && c.value <= 12);
+      for (const y of years) {
+        const m = months.find((mc) => mc.col.raw.toLowerCase() === y.col.raw.toLowerCase());
+        if (!m) continue;
+        const ymStr = `${String(y.value).padStart(4, "0")}-${String(m.value).padStart(2, "0")}`;
+        const range = addOneMonthIso(ymStr);
+        if (!range) continue;
 
-      // Remove individual replacements on y and m and emit a combined month range + delete redundant MONTH clause
-      ctx.replacements = ctx.replacements.filter(
-        (r) =>
-          !(r.start === y.predStart && r.end === y.predEnd) &&
-          !(r.start === m.predStart && r.end === m.predEnd)
-      );
-      ctx.replacements.push({
-        start: y.predStart,
-        end: y.predEnd,
-        replacement: `${y.col.raw} >= '${range.start}' AND ${y.col.raw} < '${range.end}'`,
+        // Remove individual replacements on y and m and emit a combined month range + delete redundant MONTH clause
+        ctx.replacements = ctx.replacements.filter(
+          (r) =>
+            !(r.start === y.predStart && r.end === y.predEnd) &&
+            !(r.start === m.predStart && r.end === m.predEnd)
+        );
+        ctx.replacements.push({
+          start: y.predStart,
+          end: y.predEnd,
+          replacement: `${y.col.raw} >= '${range.start}' AND ${y.col.raw} < '${range.end}'`,
+        });
+        if (m.precedingAndStart !== undefined) {
+          ctx.replacements.push({
+            start: m.precedingAndStart,
+            end: m.predEnd,
+            replacement: "",
+          });
+        } else if (m.followingAndEnd !== undefined) {
+          ctx.replacements.push({
+            start: m.predStart,
+            end: m.followingAndEnd,
+            replacement: "",
+          });
+        }
+      }
+    }
+
+    // Detect OR across different columns
+    if (hasOr && orColumnGroups.size > 1) {
+      const fragment = ctx.query.slice(orSegmentStart, orSegmentEnd).trim();
+      addIssue(ctx, {
+        severity: "HIGH",
+        category: "SUBQUERY_OR_NOT_IN_RISK",
+        title: "OR across different columns hinders single B-Tree index seek",
+        fragment,
+        impact:
+          "An OR predicate spanning distinct columns often forces a full scan or expensive index-merge/bitmap-or plan instead of a clean single index seek.",
+        fixExplanation:
+          "Consider rewriting disjoint OR branches into two indexed SELECT queries combined with UNION ALL (or UNION if rows can overlap), each seeking its own dedicated index.",
       });
-      if (m.precedingAndStart !== undefined) {
-        ctx.replacements.push({
-          start: m.precedingAndStart,
-          end: m.predEnd,
-          replacement: "",
-        });
-      } else if (m.followingAndEnd !== undefined) {
-        ctx.replacements.push({
-          start: m.predStart,
-          end: m.followingAndEnd,
-          replacement: "",
-        });
-      }
     }
-  }
-
-  // Detect OR across different columns
-  if (hasOr && orColumnGroups.size > 1) {
-    const fragment = ctx.query.slice(orSegmentStart, orSegmentEnd).trim();
-    addIssue(ctx, {
-      severity: "HIGH",
-      category: "SUBQUERY_OR_NOT_IN_RISK",
-      title: "OR across different columns hinders single B-Tree index seek",
-      fragment,
-      impact:
-        "An OR predicate spanning distinct columns often forces a full scan or expensive index-merge/bitmap-or plan instead of a clean single index seek.",
-      fixExplanation:
-        "Consider rewriting disjoint OR branches into two indexed SELECT queries combined with UNION ALL (or UNION if rows can overlap), each seeking its own dedicated index.",
-    });
   }
 }
 
@@ -2307,11 +2857,11 @@ function tryRewriteNotInToNotExists(
   fullEnd: number
 ): TextReplacement | null {
   if (subTokens[0]?.upper !== "SELECT") return null;
-  // Locate top-level FROM and optional WHERE inside subquery
+  // Locate top-level FROM and optional WHERE inside subquery; abort if GROUP/HAVING/ORDER/LIMIT/OFFSET/FETCH/TOP
   let depth = 0;
   let fromIdx = -1;
   let whereIdx = -1;
-  let stopIdx = subTokens.length;
+  const stopIdx = subTokens.length;
 
   for (let i = 1; i < subTokens.length; i++) {
     const t = subTokens[i];
@@ -2325,16 +2875,21 @@ function tryRewriteNotInToNotExists(
       else if (t.upper === "WHERE" && fromIdx !== -1 && whereIdx === -1) whereIdx = i;
       else if (
         fromIdx !== -1 &&
-        (t.upper === "GROUP" || t.upper === "HAVING" || t.upper === "ORDER" || t.upper === "LIMIT" || t.upper === "OFFSET")
+        (t.upper === "GROUP" ||
+          t.upper === "HAVING" ||
+          t.upper === "ORDER" ||
+          t.upper === "LIMIT" ||
+          t.upper === "OFFSET" ||
+          t.upper === "FETCH")
       ) {
-        stopIdx = i;
-        break;
+        return null; // Preserve GROUP BY / HAVING / ORDER BY / LIMIT / OFFSET / FETCH semantics
       }
     }
   }
 
   if (fromIdx <= 1) return null;
   const projTokens = subTokens.slice(1, fromIdx);
+  if (projTokens.some((t) => t.upper === "TOP")) return null;
   // Skip DISTINCT if present in single-column projection
   const projClean = projTokens[0]?.upper === "DISTINCT" ? projTokens.slice(1) : projTokens;
   if (projClean.some((t) => t.raw === ",")) return null;
@@ -2346,16 +2901,96 @@ function tryRewriteNotInToNotExists(
     recordColumnUsage(ctx, outerScope, lhsCol, "JOIN", undefined, "NOT EXISTS anti-join");
   }
 
-  // Record anti-join index key on subquery table
+  // Parse subquery FROM + JOINs into isolated child scope to qualify inner column safely
   const subFromEnd = whereIdx !== -1 ? whereIdx : stopIdx;
-  const subScope: ScopeContext = { tables: [], aliasMap: new Map(outerScope.aliasMap) };
+  const subScope: ScopeContext = {
+    parent: outerScope,
+    tables: [],
+    aliasMap: new Map<string, TableEntry>(),
+    cteNames: new Set<string>(),
+  };
   let fIdx = fromIdx + 1;
-  if (fIdx < subFromEnd) {
-    parseTableFactor(subTokens, fIdx, ctx, subScope, () => {});
+  while (fIdx < subFromEnd) {
+    const tok = subTokens[fIdx];
+    if (tok.raw === ",") {
+      fIdx++;
+      continue;
+    }
+    if (
+      tok.upper === "JOIN" ||
+      tok.upper === "INNER" ||
+      tok.upper === "LEFT" ||
+      tok.upper === "RIGHT" ||
+      tok.upper === "FULL" ||
+      tok.upper === "CROSS" ||
+      tok.upper === "NATURAL" ||
+      (tok.upper === "OUTER" && (subTokens[fIdx + 1]?.upper === "APPLY" || subTokens[fIdx + 1]?.upper === "JOIN"))
+    ) {
+      while (fIdx < subFromEnd) {
+        const jTok = subTokens[fIdx].upper;
+        fIdx++;
+        if (jTok === "JOIN" || jTok === "APPLY") break;
+      }
+      if (fIdx < subFromEnd) {
+        fIdx = parseTableFactor(subTokens, fIdx, ctx, subScope, () => {});
+      }
+      // Skip ON / USING condition tokens up to next JOIN or subFromEnd
+      while (
+        fIdx < subFromEnd &&
+        subTokens[fIdx].raw !== "," &&
+        subTokens[fIdx].upper !== "JOIN" &&
+        subTokens[fIdx].upper !== "INNER" &&
+        subTokens[fIdx].upper !== "LEFT" &&
+        subTokens[fIdx].upper !== "RIGHT" &&
+        subTokens[fIdx].upper !== "FULL" &&
+        subTokens[fIdx].upper !== "CROSS" &&
+        subTokens[fIdx].upper !== "NATURAL" &&
+        subTokens[fIdx].upper !== "OUTER"
+      ) {
+        if (subTokens[fIdx].raw === "(") {
+          fIdx = findMatchingParen(subTokens, fIdx) + 1;
+        } else {
+          fIdx++;
+        }
+      }
+      continue;
+    }
+    fIdx = parseTableFactor(subTokens, fIdx, ctx, subScope, () => {});
+  }
+
+  if (subScope.tables.length > 0) {
     recordColumnUsage(ctx, subScope, innerCol, "JOIN", undefined, "NOT EXISTS anti-join");
   }
 
+  // Qualify both sides to prevent `WHERE id = id` inner self-shadowing
+  let innerQual = innerCol.raw;
+  if (!innerCol.qualifier) {
+    if (subScope.tables.length === 1) {
+      const t = subScope.tables[0];
+      innerQual = `${t.alias || t.shortName}.${innerCol.column}`;
+    } else {
+      return null;
+    }
+  }
+
   const lhsText = sliceRaw(ctx.query, lhsTokens, 0, lhsTokens.length - 1);
+  let outerQual = lhsText;
+  if (lhsCol && !lhsCol.qualifier) {
+    if (outerScope.tables.length === 1) {
+      const t = outerScope.tables[0];
+      outerQual = `${t.alias || t.shortName}.${lhsCol.column}`;
+    } else {
+      return null;
+    }
+  }
+
+  const innerPrefix = innerQual.split(".")[0].toLowerCase();
+  const outerPrefix = outerQual.split(".")[0].toLowerCase();
+  if (lhsCol && innerPrefix === outerPrefix) {
+    // Same table/alias qualifier in both inner and outer would still self-shadow in SQL
+    return null;
+  }
+
   const fromEndIdx = whereIdx !== -1 ? whereIdx - 1 : stopIdx - 1;
   const fromClauseText = sliceRaw(ctx.query, subTokens, fromIdx, fromEndIdx);
   if (!fromClauseText) return null;
@@ -2377,14 +3012,15 @@ function tryRewriteNotInToNotExists(
     return {
       start: fullStart,
       end: fullEnd,
-      replacement: `NOT EXISTS (SELECT 1 ${fromClauseText} WHERE ${innerCol.raw} = ${lhsText} AND (${innerWhereRewritten}))`,
+      replacement: `NOT EXISTS (SELECT 1 ${fromClauseText} WHERE ${innerQual} = ${outerQual} AND (${innerWhereRewritten}))`,
     };
   }
 
+  ctx.replacements = ctx.replacements.filter((r) => r.start < fullStart || r.end > fullEnd);
   return {
     start: fullStart,
     end: fullEnd,
-    replacement: `NOT EXISTS (SELECT 1 ${fromClauseText} WHERE ${innerCol.raw} = ${lhsText})`,
+    replacement: `NOT EXISTS (SELECT 1 ${fromClauseText} WHERE ${innerQual} = ${outerQual})`,
   };
 }
 
@@ -2397,14 +3033,15 @@ function splitCommaItems(tokens: SqlToken[]): SqlToken[][] {
 
 /**
  * Checks SELECT projection list for `SELECT *`, `SELECT alias.*` (ignoring COUNT(*)),
- * and scalar correlated subqueries.
+ * scalar correlated subqueries, and returns projected SELECT output aliases.
  */
 function analyzeSelectProjection(
   projTokens: SqlToken[],
   ctx: AnalysisContext,
   scope: ScopeContext,
   analyzeSubqueryFn: (subTokens: SqlToken[], parentScope: ScopeContext) => void
-): void {
+): Set<string> {
+  const selectAliases = new Set<string>();
   const items = splitCommaItems(projTokens);
   for (const item of items) {
     // Strip leading DISTINCT / DISTINCT ON (...) / TOP N
@@ -2469,6 +3106,19 @@ function analyzeSelectProjection(
       }
     }
 
+    // Track explicit `expr AS alias` or implicit trailing `expr alias`
+    if (work.length >= 3 && work[work.length - 2].upper === "AS" && isIdentToken(work[work.length - 1])) {
+      selectAliases.add(work[work.length - 1].value.toLowerCase());
+    } else if (
+      work.length >= 2 &&
+      isIdentToken(work[work.length - 1]) &&
+      !RESERVED_NON_ALIAS_KEYWORDS.has(work[work.length - 1].upper) &&
+      work[work.length - 2].raw !== "." &&
+      work[work.length - 2].type !== "op"
+    ) {
+      selectAliases.add(work[work.length - 1].value.toLowerCase());
+    }
+
     // Scan for scalar subqueries inside SELECT items (e.g. correlated N+1 subquery)
     for (let i = 0; i < work.length; i++) {
       if (work[i].raw === "(" && (work[i + 1]?.upper === "SELECT" || work[i + 1]?.upper === "WITH")) {
@@ -2494,6 +3144,7 @@ function analyzeSelectProjection(
       }
     }
   }
+  return selectAliases;
 }
 
 /**
@@ -2517,6 +3168,135 @@ function isPureScalarAggregate(projTokens: SqlToken[], hasGroupBy: boolean): boo
   });
 }
 
+const MAX_RECURSIVE_SQL_DEPTH = 48;
+
+function parseFromAndJoins(
+  tokens: SqlToken[],
+  fromStart: number,
+  fromEnd: number,
+  ctx: AnalysisContext,
+  scope: ScopeContext,
+  analyzeSubqueryFn: (subTokens: SqlToken[], parentScope: ScopeContext) => void,
+  parenMap?: Int32Array,
+  analyzeSubqueryRangeFn?: (subStart: number, subEnd: number, parentScope: ScopeContext) => void
+): void {
+  let fIdx = fromStart;
+  while (fIdx < fromEnd) {
+    const tok = tokens[fIdx];
+
+    if (tok.raw === ",") {
+      fIdx++;
+      continue;
+    }
+
+    const isExplicitJoinOrApply =
+      tok.upper === "JOIN" ||
+      tok.upper === "INNER" ||
+      tok.upper === "LEFT" ||
+      tok.upper === "RIGHT" ||
+      tok.upper === "FULL" ||
+      tok.upper === "CROSS" ||
+      tok.upper === "NATURAL" ||
+      (tok.upper === "OUTER" && (tokens[fIdx + 1]?.upper === "APPLY" || tokens[fIdx + 1]?.upper === "JOIN"));
+
+    if (isExplicitJoinOrApply) {
+      let isApply = false;
+      while (fIdx < fromEnd) {
+        const jTok = tokens[fIdx].upper;
+        fIdx++;
+        if (jTok === "JOIN") break;
+        if (jTok === "APPLY") {
+          isApply = true;
+          break;
+        }
+      }
+      if (fIdx < fromEnd) {
+        fIdx = parseTableFactor(
+          tokens,
+          fIdx,
+          ctx,
+          scope,
+          analyzeSubqueryFn,
+          fromEnd,
+          parenMap,
+          analyzeSubqueryRangeFn
+        );
+      }
+      if (!isApply && fIdx < fromEnd && tokens[fIdx].upper === "ON") {
+        const onStart = fIdx + 1;
+        let onDepth = 0;
+        let onEnd = onStart;
+        while (onEnd < fromEnd) {
+          if (tokens[onEnd].raw === "(") {
+            const m = parenMap?.[onEnd] ?? -1;
+            if (m > onEnd && m < fromEnd) {
+              onEnd = m + 1;
+              continue;
+            }
+            onDepth++;
+          } else if (tokens[onEnd].raw === ")") onDepth--;
+          else if (
+            onDepth === 0 &&
+            (tokens[onEnd].raw === "," ||
+              tokens[onEnd].upper === "JOIN" ||
+              tokens[onEnd].upper === "INNER" ||
+              tokens[onEnd].upper === "LEFT" ||
+              tokens[onEnd].upper === "RIGHT" ||
+              tokens[onEnd].upper === "FULL" ||
+              tokens[onEnd].upper === "CROSS" ||
+              tokens[onEnd].upper === "NATURAL" ||
+              (tokens[onEnd].upper === "OUTER" &&
+                (tokens[onEnd + 1]?.upper === "APPLY" || tokens[onEnd + 1]?.upper === "JOIN")) ||
+              CLAUSE_STOP_KEYWORDS.has(tokens[onEnd].upper))
+          ) {
+            break;
+          }
+          onEnd++;
+        }
+        analyzePredicateList(tokens.slice(onStart, onEnd), ctx, scope, true, analyzeSubqueryFn);
+        fIdx = onEnd;
+      } else if (!isApply && fIdx < fromEnd && tokens[fIdx].upper === "USING" && tokens[fIdx + 1]?.raw === "(") {
+        const closeUsing = matchParen(tokens, fIdx + 1, parenMap, fromEnd);
+        const usingCols = splitCommaItems(tokens.slice(fIdx + 2, closeUsing));
+        for (const uc of usingCols) {
+          const colRef = parsePureColumnRef(uc);
+          if (colRef) {
+            for (const t of scope.tables) {
+              if (!t.isCte) {
+                addUsage(ctx, {
+                  tableKey: t.key,
+                  table: t.table,
+                  alias: t.alias,
+                  column: colRef.column,
+                  role: "JOIN",
+                  source: "USING",
+                });
+              }
+            }
+          }
+        }
+        fIdx = closeUsing + 1;
+      }
+      continue;
+    }
+
+    if (CLAUSE_STOP_KEYWORDS.has(tok.upper)) {
+      break;
+    }
+
+    fIdx = parseTableFactor(
+      tokens,
+      fIdx,
+      ctx,
+      scope,
+      analyzeSubqueryFn,
+      fromEnd,
+      parenMap,
+      analyzeSubqueryRangeFn
+    );
+  }
+}
+
 /**
  * Parses and analyzes a single SELECT/UPDATE/DELETE statement or CTE/subquery block.
  */
@@ -2524,45 +3304,67 @@ function analyzeStatementBlock(
   tokens: SqlToken[],
   ctx: AnalysisContext,
   parentScope: ScopeContext | null,
-  isTopLevel: boolean
+  isTopLevel: boolean,
+  nestingDepth = 0,
+  rawStart = 0,
+  rawEnd = tokens.length,
+  parenMapArg?: Int32Array
 ): void {
-  if (tokens.length === 0) return;
+  const parenMap = parenMapArg ?? buildParenMap(tokens);
+  const stripped = stripOuterParensRange(tokens, parenMap, rawStart, rawEnd);
+  if (stripped.start >= stripped.end) return;
+
+  if (nestingDepth >= MAX_RECURSIVE_SQL_DEPTH) {
+    ctx.pendingBlocks.push({
+      tokens,
+      start: stripped.start,
+      end: stripped.end,
+      parenMap,
+      parentScope,
+      isTopLevel,
+    });
+    return;
+  }
 
   const scope: ScopeContext = {
+    parent: parentScope,
     tables: [],
-    aliasMap: new Map(parentScope ? parentScope.aliasMap : []),
+    aliasMap: new Map<string, TableEntry>(),
+    cteNames: new Set<string>(),
   };
 
-  let idx = 0;
+  let idx = stripped.start;
+  const blockEnd = stripped.end;
 
   // Handle CTEs: WITH [RECURSIVE] cte1 [(cols)] AS (...), cte2 AS (...)
   if (tokens[idx]?.upper === "WITH") {
     idx++;
-    if (tokens[idx]?.upper === "RECURSIVE") idx++;
+    if (idx < blockEnd && tokens[idx]?.upper === "RECURSIVE") idx++;
 
-    while (idx < tokens.length) {
+    while (idx < blockEnd) {
       if (!isIdentToken(tokens[idx])) break;
       const cteName = tokens[idx].value;
+      scope.cteNames.add(cteName.toLowerCase());
       ctx.cteNames.add(cteName.toLowerCase());
       idx++;
 
       // Optional CTE column list `(col1, col2)`
-      if (tokens[idx]?.raw === "(") {
-        idx = findMatchingParen(tokens, idx) + 1;
+      if (idx < blockEnd && tokens[idx]?.raw === "(") {
+        idx = matchParen(tokens, idx, parenMap, blockEnd) + 1;
       }
 
-      if (tokens[idx]?.upper === "AS") idx++;
+      if (idx < blockEnd && tokens[idx]?.upper === "AS") idx++;
       // Optional MATERIALIZED / NOT MATERIALIZED in Postgres
-      if (tokens[idx]?.upper === "NOT" && tokens[idx + 1]?.upper === "MATERIALIZED") idx += 2;
-      else if (tokens[idx]?.upper === "MATERIALIZED") idx += 1;
+      if (idx + 1 < blockEnd && tokens[idx]?.upper === "NOT" && tokens[idx + 1]?.upper === "MATERIALIZED") idx += 2;
+      else if (idx < blockEnd && tokens[idx]?.upper === "MATERIALIZED") idx += 1;
 
-      if (tokens[idx]?.raw === "(") {
-        const closeIdx = findMatchingParen(tokens, idx);
-        analyzeStatementBlock(tokens.slice(idx + 1, closeIdx), ctx, scope, false);
+      if (idx < blockEnd && tokens[idx]?.raw === "(") {
+        const closeIdx = matchParen(tokens, idx, parenMap, blockEnd);
+        analyzeStatementBlock(tokens, ctx, scope, false, nestingDepth + 1, idx + 1, closeIdx, parenMap);
         idx = closeIdx + 1;
       }
 
-      if (tokens[idx]?.raw === ",") {
+      if (idx < blockEnd && tokens[idx]?.raw === ",") {
         idx++;
         continue;
       }
@@ -2574,9 +3376,15 @@ function analyzeStatementBlock(
   const setOpIndices: number[] = [];
   {
     let depth = 0;
-    for (let i = idx; i < tokens.length; i++) {
-      if (tokens[i].raw === "(") depth++;
-      else if (tokens[i].raw === ")") depth--;
+    for (let i = idx; i < blockEnd; i++) {
+      if (tokens[i].raw === "(") {
+        const m = parenMap[i];
+        if (m > i && m < blockEnd) {
+          i = m;
+          continue;
+        }
+        depth++;
+      } else if (tokens[i].raw === ")") depth--;
       else if (
         depth === 0 &&
         (tokens[i].upper === "UNION" || tokens[i].upper === "INTERSECT" || tokens[i].upper === "EXCEPT")
@@ -2589,72 +3397,133 @@ function analyzeStatementBlock(
   if (setOpIndices.length > 0) {
     let start = idx;
     for (const opIdx of setOpIndices) {
-      analyzeStatementBlock(tokens.slice(start, opIdx), ctx, scope, isTopLevel);
+      analyzeStatementBlock(tokens, ctx, scope, isTopLevel, nestingDepth + 1, start, opIdx, parenMap);
       start = opIdx + 1;
-      if (tokens[start]?.upper === "ALL" || tokens[start]?.upper === "DISTINCT") start++;
+      if (start < blockEnd && (tokens[start]?.upper === "ALL" || tokens[start]?.upper === "DISTINCT")) start++;
     }
-    analyzeStatementBlock(tokens.slice(start), ctx, scope, isTopLevel);
+    analyzeStatementBlock(tokens, ctx, scope, isTopLevel, nestingDepth + 1, start, blockEnd, parenMap);
     return;
   }
 
   const analyzeSubquery = (subTokens: SqlToken[], s: ScopeContext): void => {
-    analyzeStatementBlock(subTokens, ctx, s, false);
+    analyzeStatementBlock(subTokens, ctx, s, false, nestingDepth + 1);
+  };
+  const analyzeSubqueryRange = (subStart: number, subEnd: number, s: ScopeContext): void => {
+    analyzeStatementBlock(tokens, ctx, s, false, nestingDepth + 1, subStart, subEnd, parenMap);
   };
 
   // Support UPDATE / DELETE queries cleanly as well as SELECT
-  if (tokens[idx]?.upper === "DELETE") {
+  if (idx < blockEnd && tokens[idx]?.upper === "DELETE") {
     idx++;
-    if (tokens[idx]?.upper === "FROM") idx++;
-    idx = parseTableFactor(tokens, idx, ctx, scope, analyzeSubquery);
-    if (tokens[idx]?.upper === "WHERE") {
-      let endIdx = tokens.length;
-      for (let i = idx + 1; i < tokens.length; i++) {
-        if (tokens[i].upper === "RETURNING" || tokens[i].raw === ";") {
+    if (idx < blockEnd && tokens[idx]?.upper === "TOP") {
+      idx++;
+      if (idx < blockEnd && tokens[idx]?.raw === "(") idx = matchParen(tokens, idx, parenMap, blockEnd) + 1;
+      else if (idx < blockEnd) idx++;
+      if (idx < blockEnd && tokens[idx]?.upper === "PERCENT") idx++;
+    }
+    if (idx < blockEnd && tokens[idx]?.upper === "FROM") {
+      idx++;
+    } else if (idx + 1 < blockEnd && tokens[idx + 1]?.upper === "FROM") {
+      // T-SQL `DELETE alias FROM table alias ...`
+      idx += 2;
+    }
+
+    let whereStart = -1;
+    let endIdx = blockEnd;
+    let depth = 0;
+    for (let i = idx; i < blockEnd; i++) {
+      if (tokens[i].raw === "(") {
+        const m = parenMap[i];
+        if (m > i && m < blockEnd) {
+          i = m;
+          continue;
+        }
+        depth++;
+      } else if (tokens[i].raw === ")") depth--;
+      else if (depth === 0) {
+        if ((tokens[i].upper === "RETURNING" || tokens[i].raw === ";") && endIdx === blockEnd) {
           endIdx = i;
           break;
         }
+        if (tokens[i].upper === "WHERE" && whereStart === -1) {
+          whereStart = i;
+        }
       }
-      analyzePredicateList(tokens.slice(idx + 1, endIdx), ctx, scope, false, analyzeSubquery);
+    }
+
+    let fromEnd = whereStart !== -1 ? whereStart : endIdx;
+    depth = 0;
+    for (let i = idx; i < fromEnd; i++) {
+      if (tokens[i].raw === "(") {
+        const m = parenMap[i];
+        if (m > i && m < fromEnd) {
+          i = m;
+          continue;
+        }
+        depth++;
+      } else if (tokens[i].raw === ")") depth--;
+      else if (depth === 0 && (tokens[i].upper === "OUTPUT" || tokens[i].upper === "USING")) {
+        fromEnd = i;
+        break;
+      }
+    }
+
+    parseFromAndJoins(tokens, idx, fromEnd, ctx, scope, analyzeSubquery, parenMap, analyzeSubqueryRange);
+    if (whereStart !== -1 && whereStart + 1 < endIdx) {
+      analyzePredicateList(tokens.slice(whereStart + 1, endIdx), ctx, scope, false, analyzeSubquery);
     }
     return;
   }
 
-  if (tokens[idx]?.upper === "UPDATE") {
+  if (idx < blockEnd && tokens[idx]?.upper === "UPDATE") {
     idx++;
-    idx = parseTableFactor(tokens, idx, ctx, scope, analyzeSubquery);
-    let whereStart = -1;
+    const targetStartIdx = idx;
+    // Locate SET, FROM, WHERE at depth 0
     let fromStart = -1;
+    let whereStart = -1;
+    let endIdx = blockEnd;
     let depth = 0;
-    for (let i = idx; i < tokens.length; i++) {
-      if (tokens[i].raw === "(") depth++;
-      else if (tokens[i].raw === ")") depth--;
+    for (let i = idx; i < blockEnd; i++) {
+      if (tokens[i].raw === "(") {
+        const m = parenMap[i];
+        if (m > i && m < blockEnd) {
+          i = m;
+          continue;
+        }
+        depth++;
+      } else if (tokens[i].raw === ")") depth--;
       else if (depth === 0) {
+        if ((tokens[i].upper === "RETURNING" || tokens[i].raw === ";") && endIdx === blockEnd) {
+          endIdx = i;
+          break;
+        }
         if (tokens[i].upper === "FROM" && fromStart === -1) fromStart = i;
         if (tokens[i].upper === "WHERE" && whereStart === -1) whereStart = i;
       }
     }
+
     if (fromStart !== -1) {
-      let fIdx = fromStart + 1;
-      while (fIdx < tokens.length && !CLAUSE_STOP_KEYWORDS.has(tokens[fIdx].upper)) {
-        fIdx = parseTableFactor(tokens, fIdx, ctx, scope, analyzeSubquery);
-        if (tokens[fIdx]?.raw === ",") fIdx++;
-        else break;
+      const fromEnd = whereStart !== -1 && whereStart > fromStart ? whereStart : endIdx;
+      parseFromAndJoins(tokens, fromStart + 1, fromEnd, ctx, scope, analyzeSubquery, parenMap, analyzeSubqueryRange);
+      // Only register the UPDATE target as a table if it isn't just an alias declared in FROM (e.g. T-SQL `UPDATE o SET ... FROM orders o`)
+      const targetIdent = parseDottedIdent(tokens, targetStartIdx);
+      if (targetIdent) {
+        const fullTarget = targetIdent.parts.join(".").toLowerCase();
+        if (!scope.aliasMap.has(fullTarget)) {
+          parseTableFactor(tokens, targetStartIdx, ctx, scope, analyzeSubquery, fromStart, parenMap, analyzeSubqueryRange);
+        }
       }
+    } else {
+      parseTableFactor(tokens, targetStartIdx, ctx, scope, analyzeSubquery, endIdx, parenMap, analyzeSubqueryRange);
     }
-    if (whereStart !== -1) {
-      const endIdx = tokens.findIndex((t, ti) => ti > whereStart && (t.upper === "RETURNING" || t.raw === ";"));
-      analyzePredicateList(
-        tokens.slice(whereStart + 1, endIdx === -1 ? tokens.length : endIdx),
-        ctx,
-        scope,
-        false,
-        analyzeSubquery
-      );
+
+    if (whereStart !== -1 && whereStart + 1 < endIdx) {
+      analyzePredicateList(tokens.slice(whereStart + 1, endIdx), ctx, scope, false, analyzeSubquery);
     }
     return;
   }
 
-  if (tokens[idx]?.upper !== "SELECT") {
+  if (idx >= blockEnd || tokens[idx]?.upper !== "SELECT") {
     return;
   }
 
@@ -2666,13 +3535,13 @@ function analyzeStatementBlock(
   // Check SELECT [DISTINCT [ON (...)]] [TOP N]
   {
     let p = selectStart;
-    if (tokens[p]?.upper === "DISTINCT") {
+    if (p < blockEnd && tokens[p]?.upper === "DISTINCT") {
       p++;
-      if (tokens[p]?.upper === "ON" && tokens[p + 1]?.raw === "(") {
-        p = findMatchingParen(tokens, p + 1) + 1;
+      if (p + 1 < blockEnd && tokens[p]?.upper === "ON" && tokens[p + 1]?.raw === "(") {
+        p = matchParen(tokens, p + 1, parenMap, blockEnd) + 1;
       }
     }
-    if (tokens[p]?.upper === "TOP") {
+    if (p < blockEnd && tokens[p]?.upper === "TOP") {
       hasTopPagination = true;
     }
   }
@@ -2684,12 +3553,19 @@ function analyzeStatementBlock(
   let havingIdx = -1;
   let orderByIdx = -1;
   let limitIdx = -1;
-  let endBlockIdx = tokens.length;
+  let offsetIdx = -1;
+  let endBlockIdx = blockEnd;
 
-  for (let i = selectStart; i < tokens.length; i++) {
+  for (let i = selectStart; i < blockEnd; i++) {
     const t = tokens[i];
-    if (t.raw === "(") depth++;
-    else if (t.raw === ")") depth--;
+    if (t.raw === "(") {
+      const m = parenMap[i];
+      if (m > i && m < blockEnd) {
+        i = m;
+        continue;
+      }
+      depth++;
+    } else if (t.raw === ")") depth--;
     else if (depth === 0) {
       if (t.raw === ";") {
         endBlockIdx = i;
@@ -2697,14 +3573,15 @@ function analyzeStatementBlock(
       }
       if (t.upper === "FROM" && fromIdx === -1) fromIdx = i;
       else if (t.upper === "WHERE" && whereIdx === -1) whereIdx = i;
-      else if (t.upper === "GROUP" && tokens[i + 1]?.upper === "BY" && groupByIdx === -1) groupByIdx = i;
+      else if (t.upper === "GROUP" && i + 1 < blockEnd && tokens[i + 1]?.upper === "BY" && groupByIdx === -1) groupByIdx = i;
       else if (t.upper === "HAVING" && havingIdx === -1) havingIdx = i;
-      else if (t.upper === "ORDER" && tokens[i + 1]?.upper === "BY" && orderByIdx === -1) orderByIdx = i;
-      else if (t.upper === "LIMIT" || (t.upper === "FETCH" && (tokens[i + 1]?.upper === "NEXT" || tokens[i + 1]?.upper === "FIRST"))) {
+      else if (t.upper === "ORDER" && i + 1 < blockEnd && tokens[i + 1]?.upper === "BY" && orderByIdx === -1) orderByIdx = i;
+      else if (t.upper === "LIMIT" || (t.upper === "FETCH" && i + 1 < blockEnd && (tokens[i + 1]?.upper === "NEXT" || tokens[i + 1]?.upper === "FIRST"))) {
         hasLimitOrFetch = true;
         if (limitIdx === -1) limitIdx = i;
-      } else if (t.upper === "OFFSET" && limitIdx === -1) {
-        limitIdx = i;
+      } else if (t.upper === "OFFSET") {
+        if (offsetIdx === -1) offsetIdx = i;
+        if (limitIdx === -1) limitIdx = i;
       }
     }
   }
@@ -2736,96 +3613,11 @@ function analyzeStatementBlock(
         ? limitIdx
         : endBlockIdx;
 
-    let fIdx = fromIdx + 1;
-    while (fIdx < fromEnd) {
-      const tok = tokens[fIdx];
-
-      // Comma-separated implicit join
-      if (tok.raw === ",") {
-        fIdx++;
-        continue;
-      }
-
-      // Explicit JOIN / APPLY
-      if (
-        tok.upper === "JOIN" ||
-        tok.upper === "INNER" ||
-        tok.upper === "LEFT" ||
-        tok.upper === "RIGHT" ||
-        tok.upper === "FULL" ||
-        tok.upper === "CROSS" ||
-        tok.upper === "NATURAL"
-      ) {
-        let isApply = false;
-        while (fIdx < fromEnd) {
-          const jTok = tokens[fIdx].upper;
-          fIdx++;
-          if (jTok === "JOIN") break;
-          if (jTok === "APPLY") {
-            isApply = true;
-            break;
-          }
-        }
-        if (fIdx < fromEnd) {
-          fIdx = parseTableFactor(tokens, fIdx, ctx, scope, analyzeSubquery);
-        }
-        if (!isApply && fIdx < fromEnd && tokens[fIdx].upper === "ON") {
-          const onStart = fIdx + 1;
-          let onDepth = 0;
-          let onEnd = onStart;
-          while (onEnd < fromEnd) {
-            if (tokens[onEnd].raw === "(") onDepth++;
-            else if (tokens[onEnd].raw === ")") onDepth--;
-            else if (
-              onDepth === 0 &&
-              (tokens[onEnd].raw === "," ||
-                tokens[onEnd].upper === "JOIN" ||
-                tokens[onEnd].upper === "INNER" ||
-                tokens[onEnd].upper === "LEFT" ||
-                tokens[onEnd].upper === "RIGHT" ||
-                tokens[onEnd].upper === "FULL" ||
-                tokens[onEnd].upper === "CROSS" ||
-                tokens[onEnd].upper === "NATURAL" ||
-                CLAUSE_STOP_KEYWORDS.has(tokens[onEnd].upper))
-            ) {
-              break;
-            }
-            onEnd++;
-          }
-          analyzePredicateList(tokens.slice(onStart, onEnd), ctx, scope, true, analyzeSubquery);
-          fIdx = onEnd;
-        } else if (!isApply && fIdx < fromEnd && tokens[fIdx].upper === "USING" && tokens[fIdx + 1]?.raw === "(") {
-          const closeUsing = findMatchingParen(tokens, fIdx + 1);
-          const usingCols = splitCommaItems(tokens.slice(fIdx + 2, closeUsing));
-          for (const uc of usingCols) {
-            const colRef = parsePureColumnRef(uc);
-            if (colRef) {
-              for (const t of scope.tables) {
-                if (!t.isCte) {
-                  addUsage(ctx, {
-                    tableKey: t.key,
-                    table: t.table,
-                    alias: t.alias,
-                    column: colRef.column,
-                    role: "JOIN",
-                    source: "USING",
-                  });
-                }
-              }
-            }
-          }
-          fIdx = closeUsing + 1;
-        }
-        continue;
-      }
-
-      // First table in FROM
-      fIdx = parseTableFactor(tokens, fIdx, ctx, scope, analyzeSubquery);
-    }
+    parseFromAndJoins(tokens, fromIdx + 1, fromEnd, ctx, scope, analyzeSubquery, parenMap, analyzeSubqueryRange);
   }
 
   // Analyze SELECT projections
-  analyzeSelectProjection(projTokens, ctx, scope, analyzeSubquery);
+  const selectAliases = analyzeSelectProjection(projTokens, ctx, scope, analyzeSubquery);
 
   // Analyze WHERE clause
   if (whereIdx !== -1) {
@@ -2901,10 +3693,14 @@ function analyzeStatementBlock(
 
       const col = parsePureColumnRef(colSlice);
       if (col) {
-        const tbl = resolveColumnTable(col, scope, ctx);
-        if (tbl && !tbl.isCte) {
-          sortTables.add(tbl.key);
-          recordColumnUsage(ctx, scope, col, "SORT", dir, orderFragment);
+        if (!col.qualifier && selectAliases.has(col.column.toLowerCase())) {
+          hasExprSort = true;
+        } else {
+          const tbl = resolveColumnTable(col, scope, ctx);
+          if (tbl && !tbl.isCte) {
+            sortTables.add(tbl.key);
+            recordColumnUsage(ctx, scope, col, "SORT", dir, orderFragment);
+          }
         }
       } else if (colSlice.length > 0 && colSlice[0].type !== "number") {
         hasExprSort = true;
@@ -2947,7 +3743,23 @@ function analyzeStatementBlock(
     }
   }
 
-  // Check pagination on outer query (non-scalar-aggregate SELECT)
+  // Check pagination & deep OFFSET on outer query (non-scalar-aggregate SELECT)
+  if (isTopLevel && offsetIdx !== -1) {
+    const offsetVal = parseNumericToken(tokens.slice(offsetIdx + 1, offsetIdx + 2));
+    if (offsetVal !== null && offsetVal >= 1000) {
+      addIssue(ctx, {
+        severity: "MEDIUM",
+        category: "MISSING_PAGINATION_LIMIT",
+        title: `Deep OFFSET (${offsetVal}) degrades pagination performance`,
+        fragment: sliceRaw(ctx.query, tokens, offsetIdx, Math.min(offsetIdx + 1, endBlockIdx - 1)),
+        impact:
+          "Large OFFSET scans and discards O(offset + limit) rows on every page request, causing CPU and I/O spikes.",
+        fixExplanation:
+          "Switch from OFFSET pagination to keyset/cursor pagination (WHERE id > @lastId ORDER BY id LIMIT @limit).",
+      });
+    }
+  }
+
   if (
     isTopLevel &&
     !hasTopPagination &&
@@ -2996,12 +3808,14 @@ function applyReplacements(query: string, replacements: TextReplacement[]): stri
     }
   }
 
-  let result = query;
-  for (let i = nonOverlapping.length - 1; i >= 0; i--) {
-    const r = nonOverlapping[i];
-    result = result.slice(0, r.start) + r.replacement + result.slice(r.end);
+  const parts: string[] = [];
+  let cursor = 0;
+  for (const r of nonOverlapping) {
+    parts.push(query.slice(cursor, r.start), r.replacement);
+    cursor = r.end;
   }
-  return result.trim();
+  parts.push(query.slice(cursor));
+  return parts.join("").trim();
 }
 
 /**
@@ -3021,7 +3835,7 @@ function formatSql(sql: string): string {
   let currentClause = "";
 
   const pushNewline = (extraIndent = 0): void => {
-    const indent = "  ".repeat(Math.max(0, depth + extraIndent));
+    const indent = "  ".repeat(Math.min(16, Math.max(0, depth + extraIndent)));
     out.push("\n" + indent);
   };
 
@@ -3041,7 +3855,8 @@ function formatSql(sql: string): string {
       continue;
     }
 
-    const displayRaw = t.type === "word" && MAJOR_FORMAT_KEYWORDS.has(t.upper) ? t.upper : t.raw;
+    const displayRaw =
+      t.type === "word" && MAJOR_FORMAT_KEYWORDS.has(t.upper) && prev?.raw !== "." ? t.upper : t.raw;
 
     if (t.raw === "(") {
       const noSpaceBefore =
@@ -3061,6 +3876,7 @@ function formatSql(sql: string): string {
           prev.upper === "UPPER" ||
           prev.upper === "LOWER" ||
           prev.upper === "LEFT" ||
+          prev.upper === "RIGHT" ||
           prev.upper === "SUBSTRING" ||
           prev.upper === "COUNT" ||
           prev.upper === "SUM" ||
@@ -3084,8 +3900,18 @@ function formatSql(sql: string): string {
       continue;
     }
 
-    if (t.raw === "," || t.raw === ";") {
-      out.push(t.raw);
+    if (t.raw === ",") {
+      out.push(",");
+      continue;
+    }
+
+    if (t.raw === ";") {
+      out.push(";");
+      inBetween = false;
+      currentClause = "";
+      if (next && next.type !== "comment") {
+        pushNewline();
+      }
       continue;
     }
 
@@ -3102,41 +3928,42 @@ function formatSql(sql: string): string {
       continue;
     }
 
-    // Break onto new lines for major clauses at current block depth
+    // Break onto new lines for major clauses at current block depth (never after `.`!)
     const isMajorBreak =
-      t.upper === "SELECT" ||
-      t.upper === "FROM" ||
-      t.upper === "WHERE" ||
-      t.upper === "HAVING" ||
-      t.upper === "LIMIT" ||
-      t.upper === "OFFSET" ||
-      t.upper === "FETCH" ||
-      t.upper === "UNION" ||
-      t.upper === "INTERSECT" ||
-      t.upper === "EXCEPT" ||
-      t.upper === "RETURNING" ||
-      (t.upper === "GROUP" && next?.upper === "BY") ||
-      (t.upper === "ORDER" && next?.upper === "BY") ||
-      t.upper === "INNER" ||
-      t.upper === "LEFT" ||
-      t.upper === "RIGHT" ||
-      t.upper === "FULL" ||
-      (t.upper === "CROSS" && (next?.upper === "JOIN" || next?.upper === "APPLY")) ||
-      (t.upper === "OUTER" && next?.upper === "APPLY") ||
-      (t.upper === "JOIN" &&
-        prev?.upper !== "INNER" &&
-        prev?.upper !== "LEFT" &&
-        prev?.upper !== "RIGHT" &&
-        prev?.upper !== "FULL" &&
-        prev?.upper !== "CROSS" &&
-        prev?.upper !== "NATURAL" &&
-        prev?.upper !== "OUTER");
+      prev?.raw !== "." &&
+      (t.upper === "SELECT" ||
+        t.upper === "FROM" ||
+        t.upper === "WHERE" ||
+        t.upper === "HAVING" ||
+        t.upper === "LIMIT" ||
+        t.upper === "OFFSET" ||
+        t.upper === "FETCH" ||
+        t.upper === "UNION" ||
+        t.upper === "INTERSECT" ||
+        t.upper === "EXCEPT" ||
+        t.upper === "RETURNING" ||
+        (t.upper === "GROUP" && next?.upper === "BY") ||
+        (t.upper === "ORDER" && next?.upper === "BY") ||
+        (t.upper === "INNER" && next?.upper === "JOIN") ||
+        ((t.upper === "LEFT" || t.upper === "RIGHT" || t.upper === "FULL") &&
+          (next?.upper === "JOIN" || next?.upper === "OUTER")) ||
+        (t.upper === "CROSS" && (next?.upper === "JOIN" || next?.upper === "APPLY")) ||
+        (t.upper === "OUTER" && next?.upper === "APPLY") ||
+        (t.upper === "JOIN" &&
+          prev?.upper !== "INNER" &&
+          prev?.upper !== "LEFT" &&
+          prev?.upper !== "RIGHT" &&
+          prev?.upper !== "FULL" &&
+          prev?.upper !== "CROSS" &&
+          prev?.upper !== "NATURAL" &&
+          prev?.upper !== "OUTER"));
 
     if (isMajorBreak && out.length > 0) {
       if (t.upper === "SELECT" || t.upper === "FROM" || t.upper === "WHERE" || t.upper === "GROUP" || t.upper === "ORDER" || t.upper === "HAVING" || t.upper === "LIMIT") {
         currentClause = t.upper;
       }
-      if (!(prev?.raw === "(")) {
+      const lastOut = out[out.length - 1] ?? "";
+      if (prev?.raw !== "(" && !(lastOut.startsWith("\n") && lastOut.trim() === "")) {
         pushNewline();
       }
       out.push(displayRaw);
@@ -3174,7 +4001,9 @@ function formatSql(sql: string): string {
 
   return out
     .join("")
-    .replace(/[ \t]+\n/g, "\n")
+    .split("\n")
+    .map((line) => line.trimEnd())
+    .join("\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 }
@@ -3211,16 +4040,18 @@ function buildRecommendedIndexes(ctx: AnalysisContext): RecommendedIndex[] {
   const grouped = new Map<string, { table: string; alias: string; usages: ColumnUsage[] }>();
 
   for (const u of ctx.usages) {
-    let bucket = grouped.get(u.tableKey);
+    const groupKey = u.disjointGroup ? `${u.tableKey}::${u.disjointGroup}` : u.tableKey;
+    let bucket = grouped.get(groupKey);
     if (!bucket) {
       bucket = { table: u.table, alias: u.alias, usages: [] };
-      grouped.set(u.tableKey, bucket);
+      grouped.set(groupKey, bucket);
     }
     bucket.usages.push(u);
   }
 
   const recommendations: RecommendedIndex[] = [];
   const usedIndexNames = new Set<string>();
+  const seenSignatures = new Set<string>();
 
   const uniqueIndexName = (base: string): string => {
     const truncated = base.slice(0, 60).replace(/_+$/, "") || "idx_custom";
@@ -3287,31 +4118,40 @@ function buildRecommendedIndexes(ctx: AnalysisContext): RecommendedIndex[] {
     const mssqlTable = formatMssqlTableName(bucket.table);
 
     if (orderedBtreeCols.length > 0) {
-      const colSuffix = orderedBtreeCols.map((c) => sanitizeIdentForName(c.column)).join("_");
-      const indexName = uniqueIndexName(`idx_${cleanTable}_${colSuffix}`);
-      const pgColSpecs = orderedBtreeCols
-        .map((c) => `${formatIdentCol(c.column, "postgres")}${c.direction === "DESC" ? " DESC" : ""}`)
-        .join(", ");
-      const mssqlColSpecs = orderedBtreeCols
-        .map((c) => `${formatIdentCol(c.column, "sqlserver")}${c.direction === "DESC" ? " DESC" : ""}`)
-        .join(", ");
+      const btreeSig = `${bucket.table.toLowerCase()}::btree::${orderedBtreeCols
+        .map((c) => `${c.column.toLowerCase()}:${c.direction ?? "ASC"}`)
+        .join(",")}`;
+      if (!seenSignatures.has(btreeSig)) {
+        seenSignatures.add(btreeSig);
+        const colSuffix = orderedBtreeCols.map((c) => sanitizeIdentForName(c.column)).join("_");
+        const indexName = uniqueIndexName(`idx_${cleanTable}_${colSuffix}`);
+        const pgColSpecs = orderedBtreeCols
+          .map((c) => `${formatIdentCol(c.column, "postgres")}${c.direction === "DESC" ? " DESC" : ""}`)
+          .join(", ");
+        const mssqlColSpecs = orderedBtreeCols
+          .map((c) => `${formatIdentCol(c.column, "sqlserver")}${c.direction === "DESC" ? " DESC" : ""}`)
+          .join(", ");
 
-      const roleSummary = orderedBtreeCols
-        .map((c) => `${c.column} (${c.role}${c.direction ? ` ${c.direction}` : ""})`)
-        .join(" -> ");
+        const roleSummary = orderedBtreeCols
+          .map((c) => `${c.column} (${c.role}${c.direction ? ` ${c.direction}` : ""})`)
+          .join(" -> ");
 
-      recommendations.push({
-        table: bucket.table,
-        ...(bucket.alias ? { alias: bucket.alias } : {}),
-        columns: orderedBtreeCols,
-        indexName,
-        postgresDdl: `CREATE INDEX CONCURRENTLY IF NOT EXISTS ${indexName} ON ${pgTable} (${pgColSpecs});`,
-        sqlServerDdl: `CREATE NONCLUSTERED INDEX ${indexName} ON ${mssqlTable} (${mssqlColSpecs}) WITH (ONLINE = ON);`,
-        rationale: `Ordered by B-Tree selectivity (EQUALITY -> JOIN -> RANGE -> SORT): ${roleSummary}.`,
-      });
+        recommendations.push({
+          table: bucket.table,
+          ...(bucket.alias ? { alias: bucket.alias } : {}),
+          columns: orderedBtreeCols,
+          indexName,
+          postgresDdl: `CREATE INDEX CONCURRENTLY IF NOT EXISTS ${indexName} ON ${pgTable} (${pgColSpecs});`,
+          sqlServerDdl: `CREATE NONCLUSTERED INDEX ${indexName} ON ${mssqlTable} (${mssqlColSpecs}) WITH (ONLINE = ON);`,
+          rationale: `Ordered by B-Tree selectivity (EQUALITY -> JOIN -> RANGE -> SORT): ${roleSummary}.`,
+        });
+      }
     }
 
     for (const trgm of trgmCols.values()) {
+      const trgmSig = `${bucket.table.toLowerCase()}::trgm::${trgm.column.toLowerCase()}`;
+      if (seenSignatures.has(trgmSig)) continue;
+      seenSignatures.add(trgmSig);
       const cleanCol = sanitizeIdentForName(trgm.column);
       const indexName = uniqueIndexName(`idx_${cleanTable}_${cleanCol}_trgm`);
       const pgCol = formatIdentCol(trgm.column, "postgres");
@@ -3435,31 +4275,96 @@ export function analyzeSqlQuery(input: SqlSurgeonInput): SqlSurgeonResult {
     cteNames: new Set<string>(),
     tablesDetected: [],
     tableSeenKeys: new Set<string>(),
-    globalAliasMap: new Map<string, TableEntry>(),
     issues: [],
     issueDedupe: new Set<string>(),
     replacements: [],
     usages: [],
+    pendingBlocks: [],
   };
 
-  // Support semicolon-separated multi-statement SQL if provided
-  let stmtStart = 0;
+  // Support semicolon-separated and T-SQL standalone `GO` batch-separated multi-statement SQL
+  let atLineStart = true;
   let depth = 0;
+  let currentStmt: SqlToken[] = [];
   const statements: SqlToken[][] = [];
-  for (let i = 0; i < sigTokens.length; i++) {
-    if (sigTokens[i].raw === "(") depth++;
-    else if (sigTokens[i].raw === ")") depth = Math.max(0, depth - 1);
-    else if (sigTokens[i].raw === ";" && depth === 0) {
-      if (i > stmtStart) statements.push(sigTokens.slice(stmtStart, i));
-      stmtStart = i + 1;
+
+  for (let i = 0; i < allTokens.length; i++) {
+    const t = allTokens[i];
+    if (t.type === "whitespace") {
+      if (t.raw.includes("\n") || t.raw.includes("\r")) atLineStart = true;
+      continue;
     }
+    if (t.type === "comment") continue;
+
+    if (depth === 0 && atLineStart && t.type === "word" && t.upper === "GO") {
+      let j = i + 1;
+      let countTokens = 0;
+      let validGo = true;
+      while (j < allTokens.length) {
+        const nt = allTokens[j];
+        if (nt.type === "whitespace") {
+          if (nt.raw.includes("\n") || nt.raw.includes("\r")) break;
+          j++;
+          continue;
+        }
+        if (nt.type === "comment") {
+          if (nt.raw.startsWith("--")) break;
+          j++;
+          continue;
+        }
+        if (nt.type === "number" && countTokens === 0) {
+          countTokens++;
+          j++;
+          continue;
+        }
+        validGo = false;
+        break;
+      }
+      if (validGo) {
+        if (currentStmt.length > 0) {
+          statements.push(currentStmt);
+          currentStmt = [];
+        }
+        i = j - 1;
+        atLineStart = false;
+        continue;
+      }
+    }
+
+    atLineStart = false;
+    if (t.raw === "(") depth++;
+    else if (t.raw === ")") depth = Math.max(0, depth - 1);
+
+    if (t.raw === ";" && depth === 0) {
+      if (currentStmt.length > 0) {
+        statements.push(currentStmt);
+        currentStmt = [];
+      }
+      continue;
+    }
+    currentStmt.push(t);
   }
-  if (stmtStart < sigTokens.length) {
-    statements.push(sigTokens.slice(stmtStart));
+  if (currentStmt.length > 0) {
+    statements.push(currentStmt);
   }
 
   for (const stmt of statements) {
-    analyzeStatementBlock(stmt, ctx, null, true);
+    ctx.cteNames.clear();
+    const stmtParenMap = buildParenMap(stmt);
+    analyzeStatementBlock(stmt, ctx, null, true, 0, 0, stmt.length, stmtParenMap);
+    while (ctx.pendingBlocks.length > 0) {
+      const nextBlock = ctx.pendingBlocks.shift()!;
+      analyzeStatementBlock(
+        nextBlock.tokens,
+        ctx,
+        nextBlock.parentScope,
+        nextBlock.isTopLevel,
+        0,
+        nextBlock.start,
+        nextBlock.end,
+        nextBlock.parenMap
+      );
+    }
   }
 
   emitUnindexedFilterAdvisory(ctx);

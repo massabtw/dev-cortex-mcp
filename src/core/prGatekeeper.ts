@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import * as fs from "node:fs";
 import path from "node:path";
 
 /** Severity level of a PR gatekeeper finding. */
@@ -85,7 +86,7 @@ interface ParsedFileDiff {
 type FileKind = "csharp" | "typescript" | "sql" | "config" | "doc" | "lockfile" | "other";
 
 interface MultiLineStringState {
-  kind: "template" | "csharp_verbatim" | "csharp_verbatim_interp";
+  kind: "template" | "csharp_verbatim" | "csharp_verbatim_interp" | "csharp_raw" | "csharp_raw_interp";
   startLine: number;
   firstAddedLine: number | null;
   firstAddedInterpLine: number | null;
@@ -93,6 +94,8 @@ interface MultiLineStringState {
   hasAddedLine: boolean;
   buffer: string;
   taggedSafe: boolean;
+  rawQuoteCount?: number;
+  rawDollarCount?: number;
 }
 
 interface LexedLine {
@@ -111,6 +114,7 @@ interface LoopEntry {
   depth: number;
   line: number;
   isAdded: boolean;
+  enteredBodyBrace?: boolean;
 }
 
 interface CatchEntry {
@@ -169,7 +173,34 @@ const DAPPER_METHODS_RE =
   /\.\s*(QueryAsync|QueryFirstOrDefaultAsync|QuerySingleOrDefaultAsync|QueryFirstAsync|QuerySingleAsync|QueryMultipleAsync|ExecuteAsync|ExecuteScalarAsync)\s*(?:<[^>]+>)?\s*\(/;
 
 const SQL_CLAUSE_RE =
-  /(?:\bSELECT\b[\s\S]*?\bFROM\b|\bINSERT\s+INTO\b|\bUPDATE\s+[A-Za-z_\[`"#@][\w.\[\]]*\s+SET\b|\bDELETE\s+FROM\b|\bMERGE\s+(?:INTO\s+)?[A-Za-z_\[`"#@]|\bEXEC(?:UTE)?\s+(?:dbo\.|sp_|xp_)?[A-Za-z_\[`"@][\w.]*|(?:^|\s)\b(?:WHERE|AND|OR|HAVING)\s+[A-Za-z_\[`"@][\w.\[\]]*\s*(?:=|!=|<>|>=|<=|>|<|LIKE\b|ILIKE\b|IN\s*\()|\bORDER\s+BY\s+(?:\$\{|\{)|\bFROM\s+(?:\$\{|\{))/i;
+  /(?:\bSELECT\s+(?:\*|[A-Za-z_\[`"@$\{][\w.\[\], *${}]{0,120}?)\s+FROM\s+[A-Za-z_\[`"@$\{](?=[\s\S]{0,200}?(?:\bWHERE\b|\bJOIN\b|\bORDER\s+BY\b|\bGROUP\s+BY\b|\bHAVING\b|\bLIMIT\b|\bOFFSET\b|\bUNION\b|\bINTO\b|[A-Za-z_]\w*\.[A-Za-z_]\w*|\$\{|\{)|[\s\S]*)|(?:\bSELECT\s+\*\s+FROM\b)|\bINSERT\s+INTO\s+[A-Za-z_\[`"@$\{]|\bUPDATE\s+[A-Za-z_\[`"#@][\w.\[\]]*\s+SET\b|\bDELETE\s+FROM\s+[A-Za-z_\[`"@$\{]|\bMERGE\s+(?:INTO\s+)?[A-Za-z_\[`"#@]|\bEXEC(?:UTE)?\s+(?:dbo\.|sp_|xp_)?[A-Za-z_\[`"@][\w.]*\s+(?:@|\$\{|\{)|\b(?:WHERE|HAVING)\s+[A-Za-z_\[`"@][\w.\[\]]*\s*(?:=|!=|<>|>=|<=|>|<|\bLIKE\b|\bILIKE\b|\bIN\s*\()|\bORDER\s+BY\s+(?:\$\{|\{)|\bFROM\s+(?:\$\{|\{))/i;
+
+function isLikelySqlText(text: string): boolean {
+  if (!SQL_CLAUSE_RE.test(text)) return false;
+  // Extra guard against natural-language `Select <noun> from <expr>` sentences lacking SQL syntax
+  const selectMatch = /\bSELECT\b([\s\S]{0,160}?)\bFROM\b\s*([^\r\n;]*)/i.exec(text);
+  if (selectMatch) {
+    const proj = selectMatch[1].trim();
+    const afterFrom = selectMatch[2].trim();
+    const isAllCapsSelect = /\bSELECT\b/.test(text) && /\bFROM\b/.test(text);
+    const hasSqlMarkers =
+      proj.includes("*") ||
+      proj.includes(",") ||
+      proj.includes("(") ||
+      proj.includes(".") ||
+      proj.includes("${") ||
+      proj.includes("{") ||
+      /\b(?:DISTINCT|TOP|WHERE|JOIN|ORDER\s+BY|GROUP\s+BY|HAVING|LIMIT|OFFSET|UNION|INTO)\b/i.test(text) ||
+      /^(?:\$\{[^}]+\}|\{[^}]+\})\s*(?:$|;|,|\b(?:AS|WHERE|(?:INNER|LEFT|RIGHT|FULL|CROSS)?\s*JOIN|ORDER\s+BY|GROUP\s+BY|HAVING|LIMIT|OFFSET|UNION|INTERSECT|EXCEPT|ON|USING)\b)/i.test(
+        afterFrom
+      ) ||
+      /^[A-Za-z_\[`"][\w.\[\]`"]*\s*(?:;|$|\s+(?:AS\s+)?[A-Za-z_]\w*\s*(?:$|;|\bWHERE\b|\bJOIN\b))/i.test(afterFrom);
+    if (!isAllCapsSelect && !hasSqlMarkers) {
+      return false;
+    }
+  }
+  return true;
+}
 
 const SECRET_TOKEN_PATTERNS: ReadonlyArray<{ label: string; regex: RegExp }> = [
   { label: "OpenAI/Stripe-style API key", regex: /\bsk-(?:proj-|live-|test-|svcacct-|ant-api\d*-)?[A-Za-z0-9_-]{16,}\b/ },
@@ -288,8 +319,11 @@ export function auditPrDiff(input: PrGatekeeperInput): PrGatekeeperResult {
 }
 
 function acquireDiffText(input: PrGatekeeperInput): string {
-  if (typeof input.diffText === "string" && input.diffText.trim().length > 0) {
-    return input.diffText;
+  if (typeof input.diffText === "string") {
+    if (input.diffText.trim().length > 0) {
+      return input.diffText;
+    }
+    throw new Error("diffText must be a non-empty unified diff string when provided.");
   }
 
   const cwd =
@@ -297,49 +331,100 @@ function acquireDiffText(input: PrGatekeeperInput): string {
       ? path.resolve(input.targetDir)
       : process.cwd();
 
+  if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) {
+    throw new Error(`Target directory does not exist: ${cwd}`);
+  }
+
+  if (typeof input.baseBranch === "string") {
+    const trimmedBranch = input.baseBranch.trim();
+    if (trimmedBranch.length === 0) {
+      throw new Error("baseBranch must not be empty when provided.");
+    }
+    if (trimmedBranch.startsWith("-")) {
+      throw new Error("baseBranch must not start with '-'.");
+    }
+  }
+
+  const workTreeCheck = tryGitCommand(cwd, ["rev-parse", "--is-inside-work-tree"]);
+  if (!workTreeCheck.ok) {
+    throw new Error(
+      `Target directory is not a valid git repository: ${cwd} (${workTreeCheck.errorMessage})`
+    );
+  }
+  if (workTreeCheck.stdout.trim() !== "true") {
+    throw new Error(`Target directory is not a valid git repository: ${cwd}`);
+  }
+
   const baseArgs = ["diff", "--no-color", "--no-ext-diff"];
 
   if (input.stagedOnly) {
-    return tryGitDiff(cwd, [...baseArgs, "--cached"]) ?? "";
+    const cached = tryGitCommand(cwd, [...baseArgs, "--cached"]);
+    if (!cached.ok) {
+      throw new Error(`Failed to read staged git diff: ${cached.errorMessage}`);
+    }
+    return cached.stdout;
   }
 
   if (typeof input.baseBranch === "string" && input.baseBranch.trim().length > 0) {
     const branch = input.baseBranch.trim();
-    if (!branch.startsWith("-")) {
-      const tripleDot = tryGitDiff(cwd, [...baseArgs, `${branch}...HEAD`]);
-      if (tripleDot !== null && tripleDot.trim().length > 0) {
-        return tripleDot;
-      }
-      const directBranch = tryGitDiff(cwd, [...baseArgs, branch]);
-      if (directBranch !== null) {
-        return directBranch;
+    const verifyBranch = tryGitCommand(cwd, ["rev-parse", "--verify", "--end-of-options", `${branch}^{commit}`]);
+    if (!verifyBranch.ok) {
+      const verifyObj = tryGitCommand(cwd, ["rev-parse", "--verify", "--end-of-options", branch]);
+      if (!verifyObj.ok) {
+        throw new Error(`Invalid base branch or revision '${branch}': ${verifyObj.errorMessage}`);
       }
     }
+
+    const tripleDot = tryGitCommand(cwd, [...baseArgs, `${branch}...HEAD`, "--"]);
+    if (tripleDot.ok && tripleDot.stdout.trim().length > 0) {
+      return tripleDot.stdout;
+    }
+    const directBranch = tryGitCommand(cwd, [...baseArgs, branch, "--"]);
+    if (directBranch.ok) {
+      return directBranch.stdout;
+    }
+    throw new Error(`Failed to diff against base branch '${branch}': ${directBranch.errorMessage}`);
   }
 
-  const headDiff = tryGitDiff(cwd, [...baseArgs, "HEAD"]);
-  if (headDiff !== null) {
-    return headDiff;
+  const headDiff = tryGitCommand(cwd, [...baseArgs, "HEAD", "--"]);
+  if (headDiff.ok) {
+    return headDiff.stdout;
   }
 
-  const cachedDiff = tryGitDiff(cwd, [...baseArgs, "--cached"]);
-  if (cachedDiff !== null && cachedDiff.trim().length > 0) {
-    return cachedDiff;
+  const cachedDiff = tryGitCommand(cwd, [...baseArgs, "--cached"]);
+  if (cachedDiff.ok && cachedDiff.stdout.trim().length > 0) {
+    return cachedDiff.stdout;
   }
 
-  return tryGitDiff(cwd, baseArgs) ?? "";
+  const workingDiff = tryGitCommand(cwd, baseArgs);
+  if (!workingDiff.ok) {
+    throw new Error(`Failed to execute git diff: ${workingDiff.errorMessage}`);
+  }
+  return workingDiff.stdout;
 }
 
-function tryGitDiff(cwd: string, args: string[]): string | null {
+function tryGitCommand(
+  cwd: string,
+  args: string[],
+): { ok: true; stdout: string } | { ok: false; errorMessage: string } {
   try {
-    return execFileSync("git", args, {
+    const stdout = execFileSync("git", args, {
       cwd,
       encoding: "utf8",
+      timeout: 15000,
       maxBuffer: 25 * 1024 * 1024,
       stdio: ["ignore", "pipe", "pipe"],
     });
-  } catch {
-    return null;
+    return { ok: true, stdout };
+  } catch (err: unknown) {
+    const stderr =
+      err && typeof err === "object" && "stderr" in err && Buffer.isBuffer((err as { stderr: unknown }).stderr)
+        ? (err as { stderr: Buffer }).stderr.toString("utf8").trim()
+        : err && typeof err === "object" && "stderr" in err && typeof (err as { stderr: unknown }).stderr === "string"
+          ? ((err as { stderr: string }).stderr).trim()
+          : "";
+    const msg = stderr || (err instanceof Error ? err.message : String(err));
+    return { ok: false, errorMessage: msg };
   }
 }
 
@@ -351,6 +436,7 @@ function parseUnifiedDiff(diffText: string): ParsedFileDiff[] {
   const fileOrder: ParsedFileDiff[] = [];
 
   let currentFile: ParsedFileDiff | null = null;
+  let currentFileIsProvisional = false;
   let currentHunk: ParsedHunk | null = null;
   let pendingOldPath: string | null = null;
   let currentNewLine = 0;
@@ -375,6 +461,30 @@ function parseUnifiedDiff(diffText: string): ParsedFileDiff[] {
     return existing;
   };
 
+  const replaceOrEnsureFile = (filePath: string): ParsedFileDiff => {
+    const clean = filePath || "unknown";
+    if (
+      currentFile &&
+      currentFileIsProvisional &&
+      currentFile.file !== clean &&
+      currentFile.hunks.length === 0 &&
+      currentFile.addedLines === 0 &&
+      currentFile.removedLines === 0
+    ) {
+      filesByName.delete(currentFile.file);
+      const existing = filesByName.get(clean);
+      if (existing) {
+        const oldIdx = fileOrder.indexOf(currentFile);
+        if (oldIdx !== -1) fileOrder.splice(oldIdx, 1);
+        return existing;
+      }
+      currentFile.file = clean;
+      filesByName.set(clean, currentFile);
+      return currentFile;
+    }
+    return ensureFile(clean);
+  };
+
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     const nextLine = i + 1 < lines.length ? lines[i + 1] : "";
@@ -382,6 +492,7 @@ function parseUnifiedDiff(diffText: string): ParsedFileDiff[] {
     if (line.startsWith("diff --git ")) {
       const parsedGitPaths = parseDiffGitHeader(line);
       currentFile = parsedGitPaths ? ensureFile(parsedGitPaths.newPath) : null;
+      currentFileIsProvisional = currentFile !== null;
       currentHunk = null;
       pendingOldPath = parsedGitPaths ? parsedGitPaths.oldPath : null;
       inHunk = false;
@@ -394,7 +505,8 @@ function parseUnifiedDiff(diffText: string): ParsedFileDiff[] {
     if (line.startsWith("rename to ") && !inHunk) {
       const renamed = normalizeDiffPath(line.slice("rename to ".length));
       if (renamed) {
-        currentFile = ensureFile(renamed);
+        currentFile = replaceOrEnsureFile(renamed);
+        currentFileIsProvisional = false;
       }
       continue;
     }
@@ -421,7 +533,8 @@ function parseUnifiedDiff(diffText: string): ParsedFileDiff[] {
       const newCandidate = normalizeDiffPath(line.slice(4));
       const resolvedPath =
         newCandidate === "/dev/null" ? pendingOldPath ?? "unknown" : newCandidate;
-      currentFile = ensureFile(resolvedPath);
+      currentFile = replaceOrEnsureFile(resolvedPath);
+      currentFileIsProvisional = false;
       currentHunk = null;
       sawRemovedSinceLastKeptLine = false;
       continue;
@@ -505,10 +618,56 @@ function parseUnifiedDiff(diffText: string): ParsedFileDiff[] {
 
 function parseDiffGitHeader(line: string): { oldPath: string; newPath: string } | null {
   const rest = line.slice("diff --git ".length).trim();
-  const quotedMatch = /^"a\/([^"]+)"\s+"b\/([^"]+)"/.exec(rest);
-  if (quotedMatch) {
-    return { oldPath: quotedMatch[1], newPath: quotedMatch[2] };
+
+  // Handle quoted left side: `"a/..." "b/..."` or `"a/..." b/...`
+  if (rest.startsWith('"')) {
+    let i = 1;
+    let oldQuoted = "";
+    while (i < rest.length) {
+      if (rest[i] === "\\" && i + 1 < rest.length) {
+        oldQuoted += rest[i + 1];
+        i += 2;
+        continue;
+      }
+      if (rest[i] === '"') {
+        i++;
+        break;
+      }
+      oldQuoted += rest[i++];
+    }
+    const afterOld = rest.slice(i).trim();
+    const oldPath = oldQuoted.startsWith("a/") ? oldQuoted.slice(2) : oldQuoted;
+    if (afterOld.startsWith('"') && afterOld.endsWith('"') && afterOld.length >= 2) {
+      const newQuoted = afterOld.slice(1, -1);
+      return { oldPath, newPath: newQuoted.startsWith("b/") ? newQuoted.slice(2) : newQuoted };
+    }
+    if (afterOld.startsWith("b/")) {
+      return { oldPath, newPath: afterOld.slice(2) };
+    }
   }
+
+  // Handle unquoted left side + quoted right side: `a/simple.cs "b/with space.cs"`
+  if (rest.startsWith("a/") && rest.endsWith('"')) {
+    const rightQuoteIdx = rest.lastIndexOf(' "b/');
+    if (rightQuoteIdx !== -1) {
+      const oldPath = rest.slice(2, rightQuoteIdx).trim();
+      const newPath = rest.slice(rightQuoteIdx + 4, -1);
+      return { oldPath, newPath };
+    }
+  }
+
+  // Handle unquoted paths containing `" b/"` when oldPath === newPath (`a/<P> b/<P>`)
+  if (rest.startsWith("a/") && rest.length % 2 === 1) {
+    const mid = (rest.length - 1) / 2;
+    if (rest[mid] === " " && rest.slice(mid + 1, mid + 3) === "b/") {
+      const left = rest.slice(2, mid);
+      const right = rest.slice(mid + 3);
+      if (left === right) {
+        return { oldPath: left, newPath: right };
+      }
+    }
+  }
+
   const simpleMatch = /^a\/(.+?)\s+b\/(.+)$/.exec(rest);
   if (simpleMatch) {
     return { oldPath: simpleMatch[1], newPath: simpleMatch[2] };
@@ -677,12 +836,16 @@ function analyzeHunk(
   let justClosedDoDepth: number | null = null;
 
   let statementBuffer = "";
+  let statementRawCode = "";
   let statementIsAdded = false;
   let statementHasAwait = false;
+  let emittedSelectStarInStmt = false;
+  let emittedConcatSqlInStmt = false;
 
   let pendingAsyncMethod: PendingAsyncMethod | null = null;
   let pendingDapperCall: PendingCallCheck | null = null;
   const commandDefVars = new Set<string>();
+  const taskVars = new Set<string>();
   const recentLines: Array<{ text: string; skeleton: string }> = [];
 
   for (let idx = 0; idx < hunk.lines.length; idx++) {
@@ -694,11 +857,7 @@ function analyzeHunk(
       pLine.isAdded,
       lexerState,
       (completedStr) => {
-        if (
-          allowSqlRules &&
-          completedStr.hasAddedLine &&
-          isInterpolatedSql(completedStr.buffer, completedStr.kind, completedStr.taggedSafe)
-        ) {
+        if (allowSqlRules && completedStr.hasAddedLine) {
           const targetLine =
             completedStr.firstAddedInterpLine ??
             completedStr.firstAddedLine ??
@@ -707,18 +866,38 @@ function analyzeHunk(
             completedStr.firstAddedInterpText ??
             findLineText(hunk.lines, targetLine) ??
             pLine.text.trim();
-          emit({
-            category: "RAW_SQL_INTERPOLATION",
-            severity: "CRITICAL",
-            title: "Dynamic SQL interpolation exposes query to SQL injection",
-            file,
-            line: targetLine,
-            snippet: targetSnippet,
-            explanation:
-              "A multi-line interpolated SQL string embeds dynamic expressions directly into SQL text instead of using parameterized queries.",
-            remediation:
-              "Replace string interpolation with parameterized SQL (Dapper `@param` / `DynamicParameters` or `$1, $2` / Prisma tagged `$queryRaw`).",
-          });
+          if (isInterpolatedSql(completedStr.buffer, completedStr.kind, completedStr.taggedSafe)) {
+            emit({
+              category: "RAW_SQL_INTERPOLATION",
+              severity: "CRITICAL",
+              title: "Dynamic SQL interpolation exposes query to SQL injection",
+              file,
+              line: targetLine,
+              snippet: targetSnippet,
+              explanation:
+                "A multi-line interpolated SQL string embeds dynamic expressions directly into SQL text instead of using parameterized queries.",
+              remediation:
+                "Replace string interpolation with parameterized SQL (Dapper `@param` / `DynamicParameters` or `$1, $2` / Prisma tagged `$queryRaw`).",
+            });
+          }
+          if (
+            /\bSELECT\s+(?:DISTINCT\s+|TOP\s*\(?\s*\d+\s*\)?\s+)?(?:[A-Za-z_]\w*\.)?\*(?!\s*\))/i.test(
+              completedStr.buffer,
+            )
+          ) {
+            emit({
+              category: "UNBOUNDED_SELECT_OR_MISSING_DISPOSE",
+              severity: "MEDIUM",
+              title: "Unbounded SELECT * query detected",
+              file,
+              line: completedStr.firstAddedLine ?? targetLine,
+              snippet: findLineText(hunk.lines, completedStr.firstAddedLine ?? targetLine) || targetSnippet,
+              explanation:
+                "SELECT * fetches all columns, breaks covering index eligibility, increases network/I/O overhead, and causes fragile DTO/Dapper mapping on schema changes.",
+              remediation:
+                "Explicitly list only the required columns in the SELECT projection.",
+            });
+          }
         }
       }
     );
@@ -727,6 +906,13 @@ function analyzeHunk(
     const skeleton = lexed.codeSkeleton;
     const code = lexed.codeWithoutComments;
 
+    if (code.trim().length > 0) {
+      statementRawCode += (statementRawCode ? " " : "") + code.trim();
+      if (statementRawCode.length > 4096) {
+        statementRawCode = statementRawCode.slice(-4096);
+      }
+    }
+
     // 1. Hardcoded secrets
     if (fileKind !== "doc" || SECRET_TOKEN_PATTERNS.some((p) => p.regex.test(pLine.text))) {
       if (pLine.isAdded) {
@@ -734,9 +920,12 @@ function analyzeHunk(
       }
     }
 
-    // 2. Unbounded SELECT * in added SQL (code or .sql)
-    if (allowSqlRules && pLine.isAdded) {
-      if (/\bSELECT\s+(?:DISTINCT\s+|TOP\s*\(?\s*\d+\s*\)?\s+)?(?:[A-Za-z_]\w*\.)?\*(?!\s*\))/i.test(code)) {
+    // 2. Unbounded SELECT * in added SQL (single-line or multi-line statement)
+    if (allowSqlRules && pLine.isAdded && !emittedSelectStarInStmt) {
+      const selectStarRe =
+        /\bSELECT\s+(?:DISTINCT\s+|TOP\s*\(?\s*\d+\s*\)?\s+)?(?:[A-Za-z_]\w*\.)?\*(?!\s*\))/i;
+      if (selectStarRe.test(code) || (code.includes("*") && selectStarRe.test(statementRawCode))) {
+        emittedSelectStarInStmt = true;
         emit({
           category: "UNBOUNDED_SELECT_OR_MISSING_DISPOSE",
           severity: "MEDIUM",
@@ -752,9 +941,26 @@ function analyzeHunk(
       }
     }
 
-    // 3. Single-line Raw SQL Interpolation / Concatenation
+    // 3. Single-line and multi-line concatenated Raw SQL Interpolation
     if (allowSqlRules && pLine.isAdded) {
-      detectSingleLineRawSql(file, pLine.lineNumber, pLine.text, code, fileKind, emit);
+      const emittedSingle = detectSingleLineRawSql(file, pLine.lineNumber, pLine.text, code, fileKind, emit);
+      if (emittedSingle) {
+        emittedConcatSqlInStmt = true;
+      } else if (!emittedConcatSqlInStmt && detectMultiLineConcatSql(statementRawCode, fileKind)) {
+        emittedConcatSqlInStmt = true;
+        emit({
+          category: "RAW_SQL_INTERPOLATION",
+          severity: "CRITICAL",
+          title: "Dynamic multi-line SQL string concatenation vulnerable to SQL injection",
+          file,
+          line: pLine.lineNumber,
+          snippet: trimmedRaw,
+          explanation:
+            "Concatenating variables across multiple lines into a SQL command string lets attackers alter query structure via crafted input.",
+          remediation:
+            "Replace string concatenation with bind parameters (`@param`, `$1`, or ORM query builders).",
+        });
+      }
     }
 
     if (!isCodeFile) {
@@ -771,6 +977,15 @@ function analyzeHunk(
       commandDefVars.add(cmdDefAssign[1]);
     }
 
+    const taskVarDecl =
+      /\b(?:Task|ValueTask)(?:<[^>]+>)?\s+([A-Za-z_]\w*)\s*=/.exec(skeleton) ??
+      /\bvar\s+([A-Za-z_]\w*)\s*=\s*(?!await\b)[^;\n]*\b[A-Za-z_]\w*Async\s*(?:<[^>]+>)?\s*\(/.exec(
+        skeleton
+      );
+    if (taskVarDecl) {
+      taskVars.add(taskVarDecl[1]);
+    }
+
     if (pLine.hadRemovedBefore && catchStack.length > 0) {
       catchStack[catchStack.length - 1].touched = true;
     }
@@ -784,6 +999,9 @@ function analyzeHunk(
     }
     if (skeleton.trim().length > 0) {
       statementBuffer += (statementBuffer ? " " : "") + skeleton.trim();
+      if (statementBuffer.length > 4096) {
+        statementBuffer = statementBuffer.slice(-4096);
+      }
     }
 
     // 4. Character-position-accurate structural tracking for loops & catch blocks
@@ -823,15 +1041,25 @@ function analyzeHunk(
           typeBlockDepths.pop();
         }
 
-        while (
-          loopStack.length > 0 &&
-          loopStack[loopStack.length - 1].kind === "braced" &&
-          braceDepth < loopStack[loopStack.length - 1].depth
-        ) {
-          loopStack.pop();
-          if (/^\s*while\s*\(/.test(skeleton.slice(c + 1))) {
-            justClosedDoDepth = braceDepth;
+        while (loopStack.length > 0) {
+          const topLoop = loopStack[loopStack.length - 1];
+          if (topLoop.kind === "braced" && braceDepth < topLoop.depth) {
+            loopStack.pop();
+            if (/^\s*while\s*\(/.test(skeleton.slice(c + 1))) {
+              justClosedDoDepth = braceDepth;
+            }
+            continue;
           }
+          if (
+            topLoop.kind === "single" &&
+            topLoop.enteredBodyBrace &&
+            braceDepth <= topLoop.depth &&
+            !/^\s*else\b/.test(skeleton.slice(c + 1))
+          ) {
+            loopStack.pop();
+            continue;
+          }
+          break;
         }
 
         c++;
@@ -902,8 +1130,28 @@ function analyzeHunk(
         // Fall through to process current character `ch` as part of body
       }
 
-      // Check for new `catch` or loop keyword starting at word boundary `c`
+      // Handle `.catch((err) => { ... })` / `.catch(function(...) { ... })` across single or multiple lines
       const prevChar = c > 0 ? skeleton[c - 1] : " ";
+      if (prevChar === "." && ch === "c") {
+        const restAfterDot = skeleton.slice(c);
+        const promiseCatchMatch =
+          /^catch\s*\(\s*(?:(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>|function\s*\([^)]*\))\s*\{/.exec(
+            restAfterDot
+          );
+        if (promiseCatchMatch) {
+          braceDepth++;
+          catchStack.push({
+            depth: braceDepth,
+            startLine: pLine.lineNumber,
+            touched: pLine.isAdded || pLine.hadRemovedBefore,
+            bodyCode: "",
+          });
+          c += promiseCatchMatch[0].length;
+          continue;
+        }
+      }
+
+      // Check for new `catch` or loop keyword starting at word boundary `c`
       if (isWordBoundaryStart(prevChar, ch)) {
         const rest = skeleton.slice(c);
 
@@ -976,6 +1224,14 @@ function analyzeHunk(
 
       if (ch === "{") {
         braceDepth++;
+        for (let li = loopStack.length - 1; li >= 0; li--) {
+          const entry = loopStack[li];
+          if (entry.kind === "single" && braceDepth > entry.depth) {
+            entry.enteredBodyBrace = true;
+          } else {
+            break;
+          }
+        }
         if (
           /(?:^|[\s;])(?:export\s+|declare\s+)*(?:interface\s+[A-Za-z_]\w*(?:<[^>]+>)?(?:\s+extends\s+[^{]+)?|type\s+[A-Za-z_]\w*(?:<[^>]+>)?\s*=)\s*\{?$/.test(
             statementBuffer
@@ -1049,11 +1305,30 @@ function analyzeHunk(
     // 7. Sync-over-async & unawaited DB/HTTP calls
     if (pLine.isAdded || statementIsAdded) {
       if (allowCsharpRules && pLine.isAdded) {
+        const hasBlockingTaskResult = (() => {
+          if (
+            /(?:Async\s*\([^)]*\)|GetAwaiter\s*\(\s*\)|Task\.(?:Run|FromResult|WhenAll|WhenAny|Delay)\s*\([^)]*\))\s*\.Result(?![\w(])/.test(
+              skeleton
+            )
+          ) {
+            return true;
+          }
+          const resRe = /\b([A-Za-z_]\w*)\.Result(?![\w(])/g;
+          let rm: RegExpExecArray | null;
+          while ((rm = resRe.exec(skeleton)) !== null) {
+            const ident = rm[1];
+            if (ident.endsWith("Task") || taskVars.has(ident)) {
+              return true;
+            }
+          }
+          return false;
+        })();
+
         if (
           /\.GetAwaiter\s*\(\s*\)\s*\.\s*GetResult\s*\(/.test(skeleton) ||
           /\.Wait\s*\(/.test(skeleton) ||
           /\bTask\.Wait(?:All|Any)\s*\(/.test(skeleton) ||
-          /\.Result(?![\w(])/.test(skeleton)
+          hasBlockingTaskResult
         ) {
           emit({
             category: "SYNC_OVER_ASYNC_OR_UNAWAITED",
@@ -1073,19 +1348,20 @@ function analyzeHunk(
       if (pLine.isAdded && UNAWAITED_ASYNC_CALL_RE.test(skeleton)) {
         const isAwaited = statementHasAwait || /\bawait\b/.test(skeleton);
         const isReturned =
-          /^\s*return\b/.test(statementBuffer) ||
-          /=>\s*(?:[A-Za-z_$][\w$.]*\s*\.)?(?:fetch|axios|prisma|Query|Execute)/.test(
-            statementBuffer
-          );
+          /(?:^|[;{}])\s*return\b/.test(statementBuffer) ||
+          /=>\s*(?!\{)/.test(statementBuffer);
         const isBatchedOrTaskVar =
           /\b(?:Task\.WhenAll|Task\.WhenAny|Promise\.all|Promise\.allSettled|Promise\.race)\s*\(/.test(
             statementBuffer
           ) ||
           /\.(?:Add|push)\s*\(/.test(statementBuffer) ||
-          /\b(?:var|const|let|Task(?:<[^>]+>)?|Promise(?:<[^>]+>)?)\s+[A-Za-z_]\w*(?:Task|Promise)\b/.test(
+          /\b(?:Task|ValueTask|Promise)(?:<[^>]+>)?\s+[A-Za-z_]\w*\s*=/.test(
             statementBuffer
           ) ||
-          /:\s*(?:Task|Promise)<[^>]+>\s*=/.test(statementBuffer);
+          /\b(?:var|const|let)\s+[A-Za-z_]\w*(?:Task|Promise)\b/.test(
+            statementBuffer
+          ) ||
+          /:\s*(?:Task|ValueTask|Promise)<[^>]+>\s*=/.test(statementBuffer);
 
         if (!isAwaited && !isReturned && !isBatchedOrTaskVar) {
           emit({
@@ -1134,7 +1410,9 @@ function analyzeHunk(
           pendingAsyncMethod = null;
         }
       } else {
-        const asyncTaskMatch = /\basync\s+Task(?:<[^>]+>)?\s+[A-Za-z_]\w*\s*\(/.exec(skeleton);
+        const asyncTaskMatch = /\basync\s+(?:Value)?Task(?:<[^>]+>)?\s+[A-Za-z_]\w*(?:<[^>]+>)?\s*\(/.exec(
+          skeleton
+        );
         if (asyncTaskMatch) {
           const openIdx = skeleton.indexOf("(", asyncTaskMatch.index);
           const pRes = advanceParens(skeleton.slice(openIdx), 0);
@@ -1257,7 +1535,7 @@ function analyzeHunk(
           statementBuffer
         );
         const isReturnedFactory =
-          /^\s*return\b/.test(statementBuffer) ||
+          /(?:^|[;{}])\s*return\b/.test(statementBuffer) ||
           /=>\s*new\s+(?:[A-Za-z_]\w*\.)?(?:SqlConnection|NpgsqlConnection)\b/.test(
             statementBuffer
           );
@@ -1281,12 +1559,18 @@ function analyzeHunk(
     // Reset statement buffer at statement terminators / block boundaries
     if (skeleton.includes(";")) {
       statementBuffer = "";
+      statementRawCode = "";
       statementIsAdded = false;
       statementHasAwait = false;
+      emittedSelectStarInStmt = false;
+      emittedConcatSqlInStmt = false;
     } else if (/[{}]/.test(skeleton) && statementBuffer.endsWith("{")) {
       statementBuffer = "";
+      statementRawCode = "";
       statementIsAdded = false;
       statementHasAwait = false;
+      emittedSelectStarInStmt = false;
+      emittedConcatSqlInStmt = false;
     }
 
     recentLines.push({ text: pLine.text, skeleton });
@@ -1328,13 +1612,14 @@ function detectHardcodedSecrets(
     }
   }
 
+  const hasPasswordKey = /(?:Password|Pwd)\s*=/i.test(target);
   const adoConnRe =
-    /(?:Server|Data Source|Host)\s*=[^;"'\n]+;[^"'\n]*(?:Password|Pwd)\s*=\s*([^;"'\s{}\$<>]+)/i;
+    /(?:Server|Data Source|Host)\s*=[^;"'\n]{1,128};[^"'\n]{0,512}?(?:Password|Pwd)\s*=\s*([^;"'\s{}\$<>]+)/i;
   const uriConnRe =
-    /(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|mssql|sqlserver|redis):\/\/[^:\s\/"']+:([^@\s\/"'{}$<>]{3,})@[^\s"']+/i;
+    /(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|mssql|sqlserver|redis):\/\/[^:\s\/"']{1,128}:([^@\s\/"'{}$<>]{3,})@[^\s"']+/i;
 
-  const adoMatch = adoConnRe.exec(target);
-  const uriMatch = uriConnRe.exec(target);
+  const adoMatch = hasPasswordKey ? adoConnRe.exec(target) : null;
+  const uriMatch = target.includes("://") ? uriConnRe.exec(target) : null;
   const connPass = adoMatch?.[1] ?? uriMatch?.[1];
   if (connPass && !isPlaceholderSecret(connPass)) {
     emit({
@@ -1420,10 +1705,10 @@ function detectSingleLineRawSql(
   codeWithoutComments: string,
   fileKind: FileKind,
   emit: (finding: Omit<PrFinding, "id">) => void
-): void {
+): boolean {
   const csharpInterpMatches = extractCSharpInterpolatedStrings(codeWithoutComments);
-  for (const strContent of csharpInterpMatches) {
-    if (hasRealCSharpInterpolation(strContent) && SQL_CLAUSE_RE.test(strContent)) {
+  for (const interp of csharpInterpMatches) {
+    if (hasRealCSharpInterpolation(interp.body, interp.dollarCount) && isLikelySqlText(interp.body)) {
       emit({
         category: "RAW_SQL_INTERPOLATION",
         severity: "CRITICAL",
@@ -1436,7 +1721,7 @@ function detectSingleLineRawSql(
         remediation:
           "Use parameterized queries (`@param` with Dapper `new { param }` or `SqlParameter`) instead of string interpolation.",
       });
-      return;
+      return true;
     }
   }
 
@@ -1444,7 +1729,7 @@ function detectSingleLineRawSql(
   if (
     strFormatMatch &&
     /\{\d+[^}]*\}/.test(strFormatMatch[1]) &&
-    SQL_CLAUSE_RE.test(strFormatMatch[1])
+    isLikelySqlText(strFormatMatch[1])
   ) {
     emit({
       category: "RAW_SQL_INTERPOLATION",
@@ -1457,12 +1742,12 @@ function detectSingleLineRawSql(
         "Formatting values into a SQL template via `string.Format` injects untrusted data directly into SQL syntax.",
       remediation: "Use parameterized queries (`@param`) instead of `string.Format`.",
     });
-    return;
+    return true;
   }
 
   const tsTemplates = extractBacktickTemplatesOnLine(codeWithoutComments);
   for (const tpl of tsTemplates) {
-    if (!tpl.taggedSafe && /\$\{[^}]+\}/.test(tpl.body) && SQL_CLAUSE_RE.test(tpl.body)) {
+    if (!tpl.taggedSafe && /\$\{[^}]+\}/.test(tpl.body) && isLikelySqlText(tpl.body)) {
       emit({
         category: "RAW_SQL_INTERPOLATION",
         severity: "CRITICAL",
@@ -1475,7 +1760,7 @@ function detectSingleLineRawSql(
         remediation:
           "Pass bind parameters (`$1, $2` with `pool.query(sql, [val])` or Prisma tagged `$queryRaw`) rather than template interpolation.",
       });
-      return;
+      return true;
     }
   }
 
@@ -1488,7 +1773,7 @@ function detectSingleLineRawSql(
   );
 
   const leftMatch = leftConcatRe.exec(codeWithoutComments);
-  if (leftMatch && SQL_CLAUSE_RE.test(leftMatch[2])) {
+  if (leftMatch && isLikelySqlText(leftMatch[2])) {
     emit({
       category: "RAW_SQL_INTERPOLATION",
       severity: "CRITICAL",
@@ -1501,11 +1786,11 @@ function detectSingleLineRawSql(
       remediation:
         "Replace string concatenation with bind parameters (`@param`, `$1`, or ORM query builders).",
     });
-    return;
+    return true;
   }
 
   const rightMatch = rightConcatRe.exec(codeWithoutComments);
-  if (rightMatch && SQL_CLAUSE_RE.test(rightMatch[3])) {
+  if (rightMatch && isLikelySqlText(rightMatch[3])) {
     emit({
       category: "RAW_SQL_INTERPOLATION",
       severity: "CRITICAL",
@@ -1518,7 +1803,30 @@ function detectSingleLineRawSql(
       remediation:
         "Replace string concatenation with bind parameters (`@param`, `$1`, or ORM query builders).",
     });
+    return true;
   }
+
+  return false;
+}
+
+function detectMultiLineConcatSql(statementRawCode: string, fileKind: FileKind): boolean {
+  if (!statementRawCode) return false;
+  const hasPlusConcat =
+    /["']\s*\+\s*(?!["'`])[A-Za-z_@$]/.test(statementRawCode) ||
+    /[A-Za-z_@$)\]]\s*\+\s*["']/.test(statementRawCode) ||
+    (fileKind === "sql" &&
+      (/['"]\s*\|\|\s*(?!['"])[A-Za-z_@$]/.test(statementRawCode) ||
+        /[A-Za-z_@$)\]]\s*\|\|\s*['"]/.test(statementRawCode)));
+  if (!hasPlusConcat) return false;
+
+  const stringChunks: string[] = [];
+  const litRe = /"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)'/g;
+  let m: RegExpExecArray | null;
+  while ((m = litRe.exec(statementRawCode)) !== null) {
+    stringChunks.push(m[1] ?? m[2] ?? "");
+  }
+  if (stringChunks.length === 0) return false;
+  return isLikelySqlText(stringChunks.join(" "));
 }
 
 function extractBalancedRhs(skeleton: string, startIdx: number): { rhs: string; endIdx: number } {
@@ -1614,14 +1922,20 @@ function detectErpOverflowRisk(
 
     if (
       /^["'`]{2}$/.test(rhs) ||
-      /^(?:null|undefined|true|false|\d+(?:\.\d+)?|string\.Empty)$/i.test(rhs)
+      /^(?:null|undefined|true|false|\d+(?:\.\d+)?|string\.Empty)$/i.test(rhs) ||
+      /^(?:this\.)?(?:id|Id|guid|Guid|index|count|total)\b(?:\.ToString\s*\([^)]*\))?$/.test(rhs) ||
+      /\b(?:Guid\.NewGuid|DateTime(?:Offset)?\.(?:Utc)?Now|nameof)\b/.test(rhs)
     ) {
       continue;
     }
 
     const hasUntrustedSource = ERP_UNTRUSTED_SOURCE_RE.test(rhs);
     const isStrictErpName = isProtheusField || ERP_STRICT_PORTUGUESE_FIELDS_RE.test(targetField);
-    if (!hasUntrustedSource && !isStrictErpName) continue;
+    const hasNonLiteralExternalInput =
+      hasUntrustedSource ||
+      (isProtheusField && !/^["'`]/.test(rhs)) ||
+      (isStrictErpName && /[A-Za-z_]\w*\s*(?:\.|\[|\()/.test(rhs) && !/\.(?:ToString|Trim)\s*\(\s*\)$/.test(rhs));
+    if (!hasNonLiteralExternalInput) continue;
 
     if (ERP_GUARD_RE.test(rhs)) continue;
 
@@ -1710,6 +2024,25 @@ function lexLine(
           mls.buffer += ch;
           i++;
         }
+      } else if (mls.kind === "csharp_raw" || mls.kind === "csharp_raw_interp") {
+        const reqQuotes = mls.rawQuoteCount ?? 3;
+        while (i < len) {
+          if (raw[i] === '"') {
+            let run = 0;
+            while (i < len && raw[i] === '"') {
+              run++;
+              i++;
+            }
+            if (run >= reqQuotes) {
+              closed = true;
+              break;
+            }
+            mls.buffer += '"'.repeat(run);
+            continue;
+          }
+          mls.buffer += raw[i];
+          i++;
+        }
       } else {
         while (i < len) {
           const ch = raw[i];
@@ -1736,7 +2069,8 @@ function lexLine(
         const hasLineInterp =
           mls.kind === "template"
             ? /\$\{[^}]+\}/.test(linePortion)
-            : mls.kind === "csharp_verbatim_interp" && hasRealCSharpInterpolation(linePortion);
+            : (mls.kind === "csharp_verbatim_interp" || mls.kind === "csharp_raw_interp") &&
+              hasRealCSharpInterpolation(linePortion, mls.rawDollarCount ?? 1);
         if (hasLineInterp) {
           mls.firstAddedInterpLine = lineNumber;
           mls.firstAddedInterpText = raw.trim();
@@ -1769,6 +2103,69 @@ function lexLine(
       state.inBlockComment = true;
       i += 2;
       continue;
+    }
+
+    // C# 11+ raw string literals: `"""..."""` or `$"""..."""` / `$$"""..."""`
+    if (fileKind === "csharp" || fileKind === "other") {
+      let dScan = i;
+      while (dScan < len && raw[dScan] === "$") dScan++;
+      const dollarCount = dScan - i;
+      if (
+        dScan + 2 < len &&
+        raw[dScan] === '"' &&
+        raw[dScan + 1] === '"' &&
+        raw[dScan + 2] === '"'
+      ) {
+        let qScan = dScan;
+        while (qScan < len && raw[qScan] === '"') qScan++;
+        const quoteCount = qScan - dScan;
+        const startPrefix = raw.slice(i, qScan);
+        i = qScan;
+        let content = "";
+        let closed = false;
+        while (i < len) {
+          if (raw[i] === '"') {
+            let run = 0;
+            while (i < len && raw[i] === '"') {
+              run++;
+              i++;
+            }
+            if (run >= quoteCount) {
+              closed = true;
+              break;
+            }
+            content += '"'.repeat(run);
+            continue;
+          }
+          content += raw[i++];
+        }
+        if (closed) {
+          codeWithoutComments += startPrefix + content + '"'.repeat(quoteCount);
+          codeSkeleton += '""';
+        } else {
+          const isInterp = dollarCount > 0;
+          state.multiLineString = {
+            kind: isInterp ? "csharp_raw_interp" : "csharp_raw",
+            startLine: lineNumber,
+            firstAddedLine: isAdded ? lineNumber : null,
+            firstAddedInterpLine:
+              isAdded && isInterp && hasRealCSharpInterpolation(content, dollarCount)
+                ? lineNumber
+                : null,
+            firstAddedInterpText:
+              isAdded && isInterp && hasRealCSharpInterpolation(content, dollarCount)
+                ? raw.trim()
+                : null,
+            hasAddedLine: isAdded,
+            buffer: content + "\n",
+            taggedSafe: false,
+            rawQuoteCount: quoteCount,
+            rawDollarCount: dollarCount,
+          };
+          codeWithoutComments += startPrefix + content;
+        }
+        continue;
+      }
     }
 
     if (
@@ -1954,28 +2351,72 @@ function lexLine(
 
 function isInterpolatedSql(
   content: string,
-  kind: "template" | "csharp_verbatim" | "csharp_verbatim_interp",
+  kind: "template" | "csharp_verbatim" | "csharp_verbatim_interp" | "csharp_raw" | "csharp_raw_interp",
   taggedSafe: boolean
 ): boolean {
-  if (kind === "csharp_verbatim" || taggedSafe) {
+  if (kind === "csharp_verbatim" || kind === "csharp_raw" || taggedSafe) {
     return false;
   }
   const hasInterpolation =
     kind === "template" ? /\$\{[^}]+\}/.test(content) : hasRealCSharpInterpolation(content);
-  return hasInterpolation && SQL_CLAUSE_RE.test(content);
+  return hasInterpolation && isLikelySqlText(content);
 }
 
-function hasRealCSharpInterpolation(strContent: string): boolean {
+function hasRealCSharpInterpolation(strContent: string, dollarCount = 1): boolean {
+  if (dollarCount >= 2) {
+    const open = "{".repeat(dollarCount);
+    const close = "}".repeat(dollarCount);
+    return strContent.includes(open) && strContent.includes(close);
+  }
   const unescaped = strContent.replace(/\{\{/g, "").replace(/\}\}/g, "");
   return /\{[^}]+\}/.test(unescaped);
 }
 
-function extractCSharpInterpolatedStrings(code: string): string[] {
-  const results: string[] = [];
+function extractCSharpInterpolatedStrings(
+  code: string
+): Array<{ body: string; dollarCount: number }> {
+  const results: Array<{ body: string; dollarCount: number }> = [];
   let i = 0;
   while (i < code.length) {
     const ch = code[i];
     const next = code[i + 1];
+
+    // C# 11+ raw interpolated string: `$"""..."""`, `$$"""..."""`
+    if (ch === "$") {
+      let dScan = i;
+      while (dScan < code.length && code[dScan] === "$") dScan++;
+      const dollarCount = dScan - i;
+      if (
+        dScan + 2 < code.length &&
+        code[dScan] === '"' &&
+        code[dScan + 1] === '"' &&
+        code[dScan + 2] === '"'
+      ) {
+        let qScan = dScan;
+        while (qScan < code.length && code[qScan] === '"') qScan++;
+        const quoteCount = qScan - dScan;
+        i = qScan;
+        let buf = "";
+        while (i < code.length) {
+          if (code[i] === '"') {
+            let run = 0;
+            while (i < code.length && code[i] === '"') {
+              run++;
+              i++;
+            }
+            if (run >= quoteCount) {
+              break;
+            }
+            buf += '"'.repeat(run);
+            continue;
+          }
+          buf += code[i++];
+        }
+        results.push({ body: buf, dollarCount });
+        continue;
+      }
+    }
+
     if (
       (ch === "$" && next === "@" && code[i + 2] === '"') ||
       (ch === "@" && next === "$" && code[i + 2] === '"')
@@ -1994,7 +2435,7 @@ function extractCSharpInterpolatedStrings(code: string): string[] {
         }
         buf += code[i++];
       }
-      results.push(buf);
+      results.push({ body: buf, dollarCount: 1 });
       continue;
     }
     if (ch === "$" && next === '"') {
@@ -2035,7 +2476,7 @@ function extractCSharpInterpolatedStrings(code: string): string[] {
         buf += c;
         i++;
       }
-      results.push(buf);
+      results.push({ body: buf, dollarCount: 1 });
       continue;
     }
     i++;
@@ -2099,7 +2540,7 @@ function hasCancellationSupport(argText: string, commandDefVars: Set<string>): b
   if (/\b(?:CommandDefinition|CancellationToken|cancellationToken)\b/.test(argText)) {
     return true;
   }
-  if (/[,\(]\s*(?:ct|token|cancelToken)\s*(?:[,)\s]|$)/.test(argText)) {
+  if (/[,\(]\s*(?:ct|token|cancelToken|stoppingToken|cancellation)\s*(?:[,)\s]|$)/i.test(argText)) {
     return true;
   }
   const singleVarMatch = /^\(\s*([A-Za-z_]\w*)\s*\)/.exec(argText.trim());

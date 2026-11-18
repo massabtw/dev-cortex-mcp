@@ -60,7 +60,7 @@ type TypeNode =
   | { kind: "array"; element: TypeRef }
   | { kind: "dictionary"; key: TypeRef; value: TypeRef }
   | { kind: "object"; fields: ParsedField[] }
-  | { kind: "custom"; name: string }
+  | { kind: "custom"; name: string; typeArgs?: TypeRef[] }
   | { kind: "union"; members: TypeRef[] };
 
 interface TypeRef {
@@ -88,6 +88,7 @@ interface ParsedContract {
   format: ConcreteFormat;
   isAnonymousName: boolean;
   isExported?: boolean;
+  typeParams?: string[];
   fields: ParsedField[];
   namedTypes: Map<string, ParsedContract>;
   definedEnums: Map<string, ParsedEnum>;
@@ -233,12 +234,110 @@ const CSHARP_MODIFIERS = new Set([
   "ref",
   "scoped",
   "this",
+  "file",
 ]);
 
 const UUID_REGEX =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ISO_DATE_REGEX =
   /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?$/;
+
+/**
+ * Scans a C# string/char literal starting at `index`:
+ * - Raw string literals (`"""..."""`, `$"""..."""`, `$$"""..."""`)
+ * - Verbatim strings (`@"..."`, `$@"..."`, `@$"..."`)
+ * - Regular/interpolated strings (`"..."`, `$"..."`)
+ * - Char literals (`'...'`)
+ * Returns the index immediately after the closing delimiter, or `-1` if `index` is not a C# literal.
+ */
+function scanCSharpStringLiteral(text: string, index: number): number {
+  const len = text.length;
+  if (index >= len) return -1;
+
+  // Check optional interpolation `$` prefix(es) for raw string `"""..."""`
+  let p = index;
+  while (p < len && text[p] === "$") p++;
+  if (p < len && text[p] === '"' && text[p + 1] === '"' && text[p + 2] === '"') {
+    let quoteCount = 0;
+    while (p < len && text[p] === '"') {
+      quoteCount++;
+      p++;
+    }
+    while (p < len) {
+      if (text[p] === '"') {
+        let run = 0;
+        while (p < len && text[p] === '"') {
+          run++;
+          p++;
+        }
+        if (run >= quoteCount) {
+          return p;
+        }
+      } else {
+        p++;
+      }
+    }
+    return len;
+  }
+
+  const ch = text[index]!;
+  const next = text[index + 1];
+  const next2 = text[index + 2];
+
+  // Verbatim strings: @"...", $@"...", @$"..."
+  if (
+    (ch === "@" && next === '"') ||
+    (ch === "$" && next === "@" && next2 === '"') ||
+    (ch === "@" && next === "$" && next2 === '"')
+  ) {
+    let i = text.indexOf('"', index) + 1;
+    while (i < len) {
+      if (text[i] === '"') {
+        if (text[i + 1] === '"') {
+          i += 2;
+          continue;
+        }
+        return i + 1;
+      }
+      i++;
+    }
+    return len;
+  }
+
+  // Regular / interpolated string: "..." or $"..."
+  if (ch === '"' || (ch === "$" && next === '"')) {
+    let i = (ch === "$" ? index + 2 : index + 1);
+    while (i < len) {
+      if (text[i] === "\\") {
+        i += 2;
+        continue;
+      }
+      if (text[i] === '"') {
+        return i + 1;
+      }
+      i++;
+    }
+    return len;
+  }
+
+  // Char literal: '...'
+  if (ch === "'") {
+    let i = index + 1;
+    while (i < len) {
+      if (text[i] === "\\") {
+        i += 2;
+        continue;
+      }
+      if (text[i] === "'") {
+        return i + 1;
+      }
+      i++;
+    }
+    return len;
+  }
+
+  return -1;
+}
 
 function toCamelCase(name: string): string {
   if (!name) return name;
@@ -280,6 +379,7 @@ function findMatchingDelimiter(
   openIndex: number,
   openChar: string,
   closeChar: string,
+  isCSharp = false,
 ): number {
   let depth = 0;
   let inSingle = false;
@@ -288,37 +388,46 @@ function findMatchingDelimiter(
   let escaped = false;
 
   for (let i = openIndex; i < text.length; i++) {
-    const ch = text[i]!;
-    if (escaped) {
-      escaped = false;
-      continue;
-    }
-    if (inSingle || inDouble || inTemplate) {
-      if (ch === "\\") {
-        escaped = true;
-      } else if (inSingle && ch === "'") {
-        inSingle = false;
-      } else if (inDouble && ch === '"') {
-        inDouble = false;
-      } else if (inTemplate && ch === "`") {
-        inTemplate = false;
+    if (isCSharp) {
+      const litEnd = scanCSharpStringLiteral(text, i);
+      if (litEnd !== -1) {
+        i = litEnd - 1;
+        continue;
       }
-      continue;
+    } else {
+      const ch = text[i]!;
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (inSingle || inDouble || inTemplate) {
+        if (ch === "\\") {
+          escaped = true;
+        } else if (inSingle && ch === "'") {
+          inSingle = false;
+        } else if (inDouble && ch === '"') {
+          inDouble = false;
+        } else if (inTemplate && ch === "`") {
+          inTemplate = false;
+        }
+        continue;
+      }
+
+      if (ch === "'") {
+        inSingle = true;
+        continue;
+      }
+      if (ch === '"') {
+        inDouble = true;
+        continue;
+      }
+      if (ch === "`") {
+        inTemplate = true;
+        continue;
+      }
     }
 
-    if (ch === "'") {
-      inSingle = true;
-      continue;
-    }
-    if (ch === '"') {
-      inDouble = true;
-      continue;
-    }
-    if (ch === "`") {
-      inTemplate = true;
-      continue;
-    }
-
+    const ch = text[i]!;
     if (ch === openChar) {
       depth++;
     } else if (ch === closeChar) {
@@ -339,7 +448,7 @@ function findMatchingDelimiter(
  * Splits a string by a top-level delimiter character while respecting nested
  * parentheses, brackets, braces, angle brackets, and quoted strings.
  */
-function splitTopLevel(input: string, separator: string): string[] {
+function splitTopLevel(input: string, separator: string, isCSharp = false): string[] {
   const parts: string[] = [];
   let parenDepth = 0;
   let bracketDepth = 0;
@@ -352,37 +461,46 @@ function splitTopLevel(input: string, separator: string): string[] {
   let start = 0;
 
   for (let i = 0; i < input.length; i++) {
-    const ch = input[i]!;
-    if (escaped) {
-      escaped = false;
-      continue;
-    }
-    if (inSingle || inDouble || inTemplate) {
-      if (ch === "\\") {
-        escaped = true;
-      } else if (inSingle && ch === "'") {
-        inSingle = false;
-      } else if (inDouble && ch === '"') {
-        inDouble = false;
-      } else if (inTemplate && ch === "`") {
-        inTemplate = false;
+    if (isCSharp) {
+      const litEnd = scanCSharpStringLiteral(input, i);
+      if (litEnd !== -1) {
+        i = litEnd - 1;
+        continue;
       }
-      continue;
+    } else {
+      const ch = input[i]!;
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (inSingle || inDouble || inTemplate) {
+        if (ch === "\\") {
+          escaped = true;
+        } else if (inSingle && ch === "'") {
+          inSingle = false;
+        } else if (inDouble && ch === '"') {
+          inDouble = false;
+        } else if (inTemplate && ch === "`") {
+          inTemplate = false;
+        }
+        continue;
+      }
+
+      if (ch === "'") {
+        inSingle = true;
+        continue;
+      }
+      if (ch === '"') {
+        inDouble = true;
+        continue;
+      }
+      if (ch === "`") {
+        inTemplate = true;
+        continue;
+      }
     }
 
-    if (ch === "'") {
-      inSingle = true;
-      continue;
-    }
-    if (ch === '"') {
-      inDouble = true;
-      continue;
-    }
-    if (ch === "`") {
-      inTemplate = true;
-      continue;
-    }
-
+    const ch = input[i]!;
     if (ch === "(") parenDepth++;
     else if (ch === ")" && parenDepth > 0) parenDepth--;
     else if (ch === "[") bracketDepth++;
@@ -467,17 +585,18 @@ function detectContractFormat(
   let csharpScore = 0;
   let tsScore = 0;
 
-  if (/\bnamespace\s+[A-Za-z_][\w.]*\s*[;{]/.test(trimmed)) csharpScore += 4;
-  if (/^\s*using\s+[A-Za-z_][\w.]*\s*;/m.test(trimmed)) csharpScore += 4;
-  if (/\[\s*(?:property\s*:\s*)?JsonPropertyName\s*\(/.test(trimmed)) csharpScore += 5;
+  if (/\bnamespace\s+[A-Za-z_][\w.]*[ \t]*[;{]/.test(trimmed)) csharpScore += 4;
+  if (/^[ \t]*using[ \t]+[A-Za-z_][\w.]*[ \t]*;/m.test(trimmed)) csharpScore += 4;
+  if (/\[\s*(?:property\s*:\s*)?(?:JsonPropertyName|JsonProperty)\s*\(/.test(trimmed)) csharpScore += 5;
   if (
-    /\b(?:public|internal|private|protected)\s+(?:sealed\s+|abstract\s+|partial\s+|readonly\s+)*(?:record(?:\s+class|\s+struct)?|class|struct)\s+[A-Za-z_]\w*/.test(
+    /\b(?:public|internal|private|protected)\s+(?:sealed\s+|abstract\s+|partial\s+|readonly\s+)*(?:record(?:\s+class|\s+struct)?|class|struct|interface|enum)\s+[A-Za-z_]\w*/.test(
       trimmed,
     )
   ) {
     csharpScore += 4;
   }
-  if (/\{\s*get\s*;(?:\s*(?:set|init)\s*;)?/.test(trimmed)) csharpScore += 5;
+  if (/\binterface\s+I[A-Z]\w*\b/.test(trimmed)) csharpScore += 2;
+  if (/\{[ \t]*get[ \t]*;(?:[ \t]*(?:set|init)[ \t]*;)?/.test(trimmed)) csharpScore += 5;
   if (/\b(?:Guid|decimal|DateTime|DateTimeOffset|DateOnly|TimeOnly|Int32|Int64|IEnumerable|IReadOnlyList|IList|ICollection|List|Dictionary)\b/.test(trimmed)) {
     csharpScore += 3;
   }
@@ -485,10 +604,14 @@ function detectContractFormat(
   if (/\b(?:export\s+)?interface\s+[A-Za-z_$][\w$]*/.test(trimmed)) tsScore += 5;
   if (/\b(?:export\s+)?type\s+[A-Za-z_$][\w$]*(?:<[^>]*>)?\s*=/.test(trimmed)) tsScore += 5;
   if (/\b(?:Array|ReadonlyArray|Record)<[^>]+>/.test(trimmed)) tsScore += 4;
-  if (/[A-Za-z_$][\w$]*\??\s*:\s*(?:string|number|boolean|unknown|any|null|undefined|Date)\b/.test(trimmed)) {
+  if (/\b[A-Za-z_$][\w$]*\??[ \t]*:[ \t]*(?:string|number|boolean|unknown|any|null|undefined|Date)\b/.test(trimmed)) {
     tsScore += 4;
   }
-  if (/\|\s*(?:null|undefined)\b/.test(trimmed)) tsScore += 3;
+  if (/\|[ \t]*(?:null|undefined)\b/.test(trimmed)) tsScore += 3;
+
+  if (trimmed.startsWith("{") && csharpScore === 0 && tsScore === 0) {
+    return "json";
+  }
 
   if (csharpScore > tsScore) return "csharp";
   if (tsScore > csharpScore) return "typescript";
@@ -506,63 +629,10 @@ function stripCSharpComments(source: string): string {
     const ch = source[i]!;
     const next = source[i + 1];
 
-    // Verbatim string @"..." or $@"..." or @$"..."
-    if (
-      (ch === "@" && next === '"') ||
-      (ch === "$" && next === "@" && source[i + 2] === '"') ||
-      (ch === "@" && next === "$" && source[i + 2] === '"')
-    ) {
-      const start = i;
-      const quotePos = source.indexOf('"', i);
-      i = quotePos + 1;
-      while (i < source.length) {
-        if (source[i] === '"') {
-          if (source[i + 1] === '"') {
-            i += 2;
-            continue;
-          }
-          i++;
-          break;
-        }
-        i++;
-      }
-      out += source.slice(start, i);
-      continue;
-    }
-
-    // Regular string "..."
-    if (ch === '"') {
-      const start = i++;
-      while (i < source.length) {
-        if (source[i] === "\\") {
-          i += 2;
-          continue;
-        }
-        if (source[i] === '"') {
-          i++;
-          break;
-        }
-        i++;
-      }
-      out += source.slice(start, i);
-      continue;
-    }
-
-    // Char literal '...'
-    if (ch === "'") {
-      const start = i++;
-      while (i < source.length) {
-        if (source[i] === "\\") {
-          i += 2;
-          continue;
-        }
-        if (source[i] === "'") {
-          i++;
-          break;
-        }
-        i++;
-      }
-      out += source.slice(start, i);
+    const litEnd = scanCSharpStringLiteral(source, i);
+    if (litEnd !== -1) {
+      out += source.slice(i, litEnd);
+      i = litEnd;
       continue;
     }
 
@@ -610,7 +680,7 @@ function extractLeadingAttributes(text: string): ExtractedAttributes {
   while (cursor < text.length) {
     while (cursor < text.length && /\s/.test(text[cursor]!)) cursor++;
     if (text[cursor] === "[") {
-      const end = findMatchingDelimiter(text, cursor, "[", "]");
+      const end = findMatchingDelimiter(text, cursor, "[", "]", true);
       if (end === -1) break;
       blocks.push(text.slice(cursor + 1, end));
       cursor = end + 1;
@@ -627,7 +697,9 @@ function extractLeadingAttributes(text: string): ExtractedAttributes {
 
   for (const attrBlock of blocks) {
     const jsonNameMatch =
-      /(?:JsonPropertyName|JsonProperty)\s*\(\s*"([^"]+)"\s*\)/.exec(attrBlock);
+      /(?:JsonPropertyName|JsonProperty)\s*\(\s*(?:PropertyName\s*=\s*)?"([^"]+)"(?:\s*,[\s\S]*)?\)/.exec(
+        attrBlock,
+      );
     if (jsonNameMatch?.[1]) {
       jsonPropertyName = jsonNameMatch[1];
     }
@@ -663,9 +735,21 @@ function extractLeadingAttributes(text: string): ExtractedAttributes {
 
 function stripCSharpNamespacePrefix(typeName: string): string {
   const cleaned = typeName.replace(/^global::/, "").trim();
-  const lastDot = cleaned.lastIndexOf(".");
-  if (lastDot === -1) return cleaned;
-  return cleaned.slice(lastDot + 1).trim();
+  let angleDepth = 0;
+  let bracketDepth = 0;
+  let lastTopDot = -1;
+  for (let i = 0; i < cleaned.length; i++) {
+    const ch = cleaned[i]!;
+    if (ch === "<") angleDepth++;
+    else if (ch === ">" && angleDepth > 0) angleDepth--;
+    else if (ch === "[") bracketDepth++;
+    else if (ch === "]" && bracketDepth > 0) bracketDepth--;
+    else if (ch === "." && angleDepth === 0 && bracketDepth === 0) {
+      lastTopDot = i;
+    }
+  }
+  if (lastTopDot === -1) return cleaned;
+  return cleaned.slice(lastTopDot + 1).trim();
 }
 
 function parseCSharpTypeRef(rawType: string, optionalDefault: boolean): TypeRef {
@@ -700,15 +784,16 @@ function parseCSharpTypeRef(rawType: string, optionalDefault: boolean): TypeRef 
     };
   }
 
-  // Handle generic types Container<Args>
+  // Handle generic types Container<Args> or CustomGeneric<Args>
   const angleIdx = working.indexOf("<");
   if (angleIdx !== -1 && working.endsWith(">")) {
-    const closeAngle = findMatchingDelimiter(working, angleIdx, "<", ">");
+    const closeAngle = findMatchingDelimiter(working, angleIdx, "<", ">", true);
     if (closeAngle === working.length - 1) {
       const containerRaw = working.slice(0, angleIdx).trim();
-      const container = stripCSharpNamespacePrefix(containerRaw).toLowerCase();
+      const containerName = stripCSharpNamespacePrefix(containerRaw);
+      const container = containerName.toLowerCase();
       const argsStr = working.slice(angleIdx + 1, closeAngle).trim();
-      const args = splitTopLevel(argsStr, ",");
+      const args = splitTopLevel(argsStr, ",", true);
 
       if (CSHARP_ARRAY_CONTAINERS.has(container) && args.length === 1) {
         const element = parseCSharpTypeRef(args[0]!, false);
@@ -730,6 +815,14 @@ function parseCSharpTypeRef(rawType: string, optionalDefault: boolean): TypeRef 
           raw: originalRaw,
         };
       }
+
+      const typeArgs = args.map((arg) => parseCSharpTypeRef(arg, false));
+      return {
+        node: { kind: "custom", name: containerName, typeArgs },
+        nullable,
+        optional: optionalDefault,
+        raw: originalRaw,
+      };
     }
   }
 
@@ -821,14 +914,14 @@ function splitCSharpModifiersTypeName(decl: string): {
 
 function parseCSharpPositionalParameters(paramListText: string): ParsedField[] {
   const fields: ParsedField[] = [];
-  const params = splitTopLevel(paramListText, ",");
+  const params = splitTopLevel(paramListText, ",", true);
 
   for (const param of params) {
     const attrs = extractLeadingAttributes(param);
     if (attrs.jsonIgnoreAlways) continue;
 
     // Split optional `= defaultValue` at top-level.
-    const eqSplit = splitTopLevel(attrs.remainder, "=");
+    const eqSplit = splitTopLevel(attrs.remainder, "=", true);
     const declPart = eqSplit[0]?.trim() ?? "";
     const defaultPart = eqSplit.length > 1 ? eqSplit.slice(1).join("=").trim() : undefined;
 
@@ -838,9 +931,12 @@ function parseCSharpPositionalParameters(paramListText: string): ParsedField[] {
     const hasNullDefault =
       defaultPart === "null" ||
       (defaultPart === "default" && parsed.typeExpr.trim().endsWith("?"));
-    const optional = hasNullDefault || attrs.jsonIgnoreWhenNull;
+    const optional = attrs.isRequiredAttr ? false : hasNullDefault || attrs.jsonIgnoreWhenNull;
     const typeRef = parseCSharpTypeRef(parsed.typeExpr, optional);
-    if (defaultPart === "null") {
+    if (attrs.isRequiredAttr) {
+      typeRef.nullable = false;
+      typeRef.optional = false;
+    } else if (defaultPart === "null") {
       typeRef.nullable = true;
     }
 
@@ -863,36 +959,16 @@ function skipCSharpStatementOrBlock(
   untilSemicolonOnly = false,
 ): number {
   let i = startIndex;
-  let inSingle = false;
-  let inDouble = false;
-  let escaped = false;
   let parenDepth = 0;
   let braceDepth = 0;
 
   while (i < text.length) {
+    const litEnd = scanCSharpStringLiteral(text, i);
+    if (litEnd !== -1) {
+      i = litEnd;
+      continue;
+    }
     const ch = text[i]!;
-    if (escaped) {
-      escaped = false;
-      i++;
-      continue;
-    }
-    if (inSingle || inDouble) {
-      if (ch === "\\") escaped = true;
-      else if (inSingle && ch === "'") inSingle = false;
-      else if (inDouble && ch === '"') inDouble = false;
-      i++;
-      continue;
-    }
-    if (ch === "'") {
-      inSingle = true;
-      i++;
-      continue;
-    }
-    if (ch === '"') {
-      inDouble = true;
-      i++;
-      continue;
-    }
     if (ch === "(") {
       parenDepth++;
       i++;
@@ -941,7 +1017,7 @@ function parseCSharpTypeBody(
     while (i < body.length) {
       while (i < body.length && /\s/.test(body[i]!)) i++;
       if (body[i] === "[") {
-        const end = findMatchingDelimiter(body, i, "[", "]");
+        const end = findMatchingDelimiter(body, i, "[", "]", true);
         if (end === -1) break;
         i = end + 1;
       } else {
@@ -953,7 +1029,7 @@ function parseCSharpTypeBody(
     // Check if this member starts a nested type declaration.
     const nestedSlice = body.slice(i);
     const nestedDeclMatch =
-      /^(?:(?:public|private|protected|internal|sealed|abstract|partial|readonly|static|new)\s+)*(?:(record(?:\s+class|\s+struct)?|class|struct|interface|enum)\s+([A-Za-z_]\w*))/.exec(
+      /^(?:(?:public|private|protected|internal|sealed|abstract|partial|readonly|static|new|file)\s+)*(?:(record(?:\s+class|\s+struct)?|class|struct|interface|enum)\s+([A-Za-z_]\w*))/.exec(
         nestedSlice,
       );
     if (nestedDeclMatch) {
@@ -978,23 +1054,12 @@ function parseCSharpTypeBody(
     let stopIndex = -1;
 
     while (i < body.length) {
-      const ch = body[i]!;
-      if (ch === '"' || ch === "'") {
-        const quote = ch;
-        i++;
-        while (i < body.length) {
-          if (body[i] === "\\") {
-            i += 2;
-            continue;
-          }
-          if (body[i] === quote) {
-            i++;
-            break;
-          }
-          i++;
-        }
+      const litEnd = scanCSharpStringLiteral(body, i);
+      if (litEnd !== -1) {
+        i = litEnd;
         continue;
       }
+      const ch = body[i]!;
       if (ch === "(") parenDepth++;
       else if (ch === ")" && parenDepth > 0) parenDepth--;
       else if (ch === "[") bracketDepth++;
@@ -1019,9 +1084,10 @@ function parseCSharpTypeBody(
 
     if (stopIndex === -1) break;
     const headerText = body.slice(headerStart, stopIndex).trim();
+    const headerWithoutWhere = headerText.replace(/\s+where\s+[\s\S]+$/, "").trim();
 
     if (stopChar === "{") {
-      const blockEnd = findMatchingDelimiter(body, stopIndex, "{", "}");
+      const blockEnd = findMatchingDelimiter(body, stopIndex, "{", "}", true);
       if (blockEnd === -1) break;
       const accessorBlock = body.slice(stopIndex + 1, blockEnd);
       i = blockEnd + 1;
@@ -1037,7 +1103,7 @@ function parseCSharpTypeBody(
       }
 
       // Methods/constructors end with `)` before `{`; indexers end with `]`.
-      if (headerText.endsWith(")") || headerText.endsWith("]")) {
+      if (headerWithoutWhere.endsWith(")") || headerWithoutWhere.endsWith("]")) {
         continue;
       }
       if (!/\b(?:get|init|set)\b/.test(accessorBlock)) {
@@ -1064,9 +1130,12 @@ function parseCSharpTypeBody(
       }
 
       const hasNullDefault = defaultPart === "null";
-      const optional = attrs.jsonIgnoreWhenNull;
+      const optional = attrs.isRequiredAttr ? false : attrs.jsonIgnoreWhenNull;
       const typeRef = parseCSharpTypeRef(parsed.typeExpr, optional);
-      if (hasNullDefault) {
+      if (attrs.isRequiredAttr) {
+        typeRef.nullable = false;
+        typeRef.optional = false;
+      } else if (hasNullDefault) {
         typeRef.nullable = true;
       }
 
@@ -1081,7 +1150,7 @@ function parseCSharpTypeBody(
       // Expression-bodied method or read-only computed property.
       const nextAfterExpr = skipCSharpStatementOrBlock(body, stopIndex + 2);
       i = nextAfterExpr;
-      if (headerText.endsWith(")") || headerText.endsWith("]")) {
+      if (headerWithoutWhere.endsWith(")") || headerWithoutWhere.endsWith("]")) {
         continue;
       }
       const attrs = extractLeadingAttributes(attrsText);
@@ -1096,7 +1165,12 @@ function parseCSharpTypeBody(
       ) {
         continue;
       }
-      const typeRef = parseCSharpTypeRef(parsed.typeExpr, attrs.jsonIgnoreWhenNull);
+      const optional = attrs.isRequiredAttr ? false : attrs.jsonIgnoreWhenNull;
+      const typeRef = parseCSharpTypeRef(parsed.typeExpr, optional);
+      if (attrs.isRequiredAttr) {
+        typeRef.nullable = false;
+        typeRef.optional = false;
+      }
       fields.push({
         originalName: parsed.name,
         wireName: attrs.jsonPropertyName ?? parsed.name,
@@ -1114,7 +1188,7 @@ function parseCSharpTypeBody(
       }
 
       // Skip constructors/abstract methods ending in `)`
-      if (headerText.endsWith(")")) continue;
+      if (headerWithoutWhere.endsWith(")")) continue;
 
       const attrs = extractLeadingAttributes(attrsText);
       if (attrs.jsonIgnoreAlways) continue;
@@ -1129,13 +1203,19 @@ function parseCSharpTypeBody(
       ) {
         continue;
       }
-      // Only include C# fields when explicitly marked with [JsonInclude] or public non-private in struct/record
+      // Only include C# fields when explicitly marked with [JsonInclude]
       if (!attrs.jsonInclude) {
         continue;
       }
 
-      const typeRef = parseCSharpTypeRef(parsed.typeExpr, attrs.jsonIgnoreWhenNull);
-      if (defaultPart === "null") typeRef.nullable = true;
+      const optional = attrs.isRequiredAttr ? false : attrs.jsonIgnoreWhenNull;
+      const typeRef = parseCSharpTypeRef(parsed.typeExpr, optional);
+      if (attrs.isRequiredAttr) {
+        typeRef.nullable = false;
+        typeRef.optional = false;
+      } else if (defaultPart === "null") {
+        typeRef.nullable = true;
+      }
       fields.push({
         originalName: parsed.name,
         wireName: attrs.jsonPropertyName ?? parsed.name,
@@ -1158,7 +1238,7 @@ function parseSingleCSharpTypeFromOffset(
 ): number {
   const slice = text.slice(offset);
   const typeMatch =
-    /^(?:\s*\[[^\]]*\]\s*)*(?:(?:public|private|protected|internal|sealed|abstract|partial|readonly|static|new)\s+)*(record(?:\s+class|\s+struct)?|class|struct|interface|enum)\s+([A-Za-z_]\w*)/.exec(
+    /^(?:\s*\[[^\]]*\]\s*)*(?:(?:public|private|protected|internal|sealed|abstract|partial|readonly|static|new|file)\s+)*(record(?:\s+class|\s+struct)?|class|struct|interface|enum)\s+([A-Za-z_]\w*)/.exec(
       slice,
     );
   if (!typeMatch) return offset;
@@ -1167,11 +1247,21 @@ function parseSingleCSharpTypeFromOffset(
   const name = typeMatch[2]!;
   let cursor = offset + typeMatch[0].length;
 
-  // Skip generic params <T, U>
+  // Capture generic type parameters `<T, U>`
+  const typeParams: string[] = [];
   while (cursor < text.length && /\s/.test(text[cursor]!)) cursor++;
   if (text[cursor] === "<") {
-    const closeAngle = findMatchingDelimiter(text, cursor, "<", ">");
-    if (closeAngle !== -1) cursor = closeAngle + 1;
+    const closeAngle = findMatchingDelimiter(text, cursor, "<", ">", true);
+    if (closeAngle !== -1) {
+      const rawParams = splitTopLevel(text.slice(cursor + 1, closeAngle), ",", true);
+      for (const rp of rawParams) {
+        const cleanP = rp.replace(/^(?:in|out)\s+/, "").trim();
+        if (/^[A-Za-z_]\w*$/.test(cleanP)) {
+          typeParams.push(cleanP);
+        }
+      }
+      cursor = closeAngle + 1;
+    }
   }
 
   if (kind === "enum") {
@@ -1179,10 +1269,10 @@ function parseSingleCSharpTypeFromOffset(
       cursor++;
     }
     if (text[cursor] === "{") {
-      const closeBrace = findMatchingDelimiter(text, cursor, "{", "}");
+      const closeBrace = findMatchingDelimiter(text, cursor, "{", "}", true);
       if (closeBrace !== -1) {
         const enumBody = text.slice(cursor + 1, closeBrace);
-        const members = splitTopLevel(enumBody, ",")
+        const members = splitTopLevel(enumBody, ",", true)
           .map((item) => item.split("=")[0]?.trim() ?? "")
           .filter((item) => item.length > 0 && /^[A-Za-z_]\w*$/.test(item));
         definedEnums.set(name.toLowerCase(), { name, members });
@@ -1193,14 +1283,17 @@ function parseSingleCSharpTypeFromOffset(
   }
 
   const fields: ParsedField[] = [];
+  const isRecord = kind.startsWith("record");
 
-  // Optional positional parameter list `(...)` on records/classes
+  // Positional parameter list `(...)` creates serialized properties ONLY on records (C# 12 primary constructors on class/struct are private captures)
   while (cursor < text.length && /\s/.test(text[cursor]!)) cursor++;
   if (text[cursor] === "(") {
-    const closeParen = findMatchingDelimiter(text, cursor, "(", ")");
+    const closeParen = findMatchingDelimiter(text, cursor, "(", ")", true);
     if (closeParen !== -1) {
-      const paramText = text.slice(cursor + 1, closeParen);
-      fields.push(...parseCSharpPositionalParameters(paramText));
+      if (isRecord) {
+        const paramText = text.slice(cursor + 1, closeParen);
+        fields.push(...parseCSharpPositionalParameters(paramText));
+      }
       cursor = closeParen + 1;
     }
   }
@@ -1211,6 +1304,11 @@ function parseSingleCSharpTypeFromOffset(
   let angleDepth = 0;
   let headerTailEnd = cursor;
   while (cursor < text.length) {
+    const litEnd = scanCSharpStringLiteral(text, cursor);
+    if (litEnd !== -1) {
+      cursor = litEnd;
+      continue;
+    }
     const ch = text[cursor]!;
     if (ch === "(") parenDepth++;
     else if (ch === ")" && parenDepth > 0) parenDepth--;
@@ -1224,10 +1322,22 @@ function parseSingleCSharpTypeFromOffset(
       }
       if (ch === "{") {
         headerTailEnd = cursor;
-        const closeBrace = findMatchingDelimiter(text, cursor, "{", "}");
+        const closeBrace = findMatchingDelimiter(text, cursor, "{", "}", true);
         if (closeBrace !== -1) {
           const bodyText = text.slice(cursor + 1, closeBrace);
-          fields.push(...parseCSharpTypeBody(bodyText, namedTypes, definedEnums));
+          const bodyFields = parseCSharpTypeBody(bodyText, namedTypes, definedEnums);
+          for (const bf of bodyFields) {
+            const existingIdx = isRecord
+              ? fields.findIndex(
+                  (pf) => pf.originalName.toLowerCase() === bf.originalName.toLowerCase(),
+                )
+              : -1;
+            if (existingIdx !== -1) {
+              fields[existingIdx] = bf;
+            } else {
+              fields.push(bf);
+            }
+          }
           cursor = closeBrace + 1;
         }
         break;
@@ -1239,7 +1349,7 @@ function parseSingleCSharpTypeFromOffset(
   const tailClause = text.slice(headerTailStart, headerTailEnd).trim();
   if (tailClause.startsWith(":") && extendsMap) {
     const withoutWhere = tailClause.slice(1).split(/\bwhere\b/)[0] ?? "";
-    const bases = splitTopLevel(withoutWhere, ",")
+    const bases = splitTopLevel(withoutWhere, ",", true)
       .map((b) => b.replace(/\([\s\S]*\)$/, "").replace(/<[\s\S]*>$/, "").trim())
       .map((b) => stripCSharpNamespacePrefix(b).toLowerCase())
       .filter((b) => b.length > 0);
@@ -1253,6 +1363,7 @@ function parseSingleCSharpTypeFromOffset(
       name,
       format: "csharp",
       isAnonymousName: false,
+      ...(typeParams.length > 0 ? { typeParams } : {}),
       fields,
       namedTypes,
       definedEnums,
@@ -1263,25 +1374,37 @@ function parseSingleCSharpTypeFromOffset(
 }
 
 function unwrapCSharpNamespaces(cleaned: string): string {
-  // Remove file-scoped namespaces & usings, unwrap block namespaces `{ ... }`.
+  // Remove file-scoped namespaces & usings safely using horizontal whitespace anchors (O(N))
   let result = cleaned
-    .replace(/^\s*using\s+(?:static\s+)?[A-Za-z_][\w.=<> ]*;\s*$/gm, "")
-    .replace(/^\s*global\s+using\s+[^;]+;\s*$/gm, "")
-    .replace(/^\s*namespace\s+[A-Za-z_][\w.]*\s*;\s*$/gm, "");
+    .replace(/^[ \t]*using[ \t]+(?:static[ \t]+)?[A-Za-z_][\w.=<> ]*;[ \t]*$/gm, "")
+    .replace(/^[ \t]*global[ \t]+using[ \t]+[^;\n]+;[ \t]*$/gm, "")
+    .replace(/^[ \t]*namespace[ \t]+[A-Za-z_][\w.]*[ \t]*;[ \t]*$/gm, "");
 
-  // Unwrap block-scoped `namespace Foo.Bar { ... }`
-  const nsRegex = /\bnamespace\s+[A-Za-z_][\w.]*\s*\{/g;
-  let match: RegExpExecArray | null;
-  while ((match = nsRegex.exec(result)) !== null) {
-    const openBrace = result.indexOf("{", match.index);
-    const closeBrace = findMatchingDelimiter(result, openBrace, "{", "}");
-    if (closeBrace !== -1) {
-      const inner = result.slice(openBrace + 1, closeBrace);
-      result = result.slice(0, match.index) + inner + result.slice(closeBrace + 1);
-      nsRegex.lastIndex = 0;
-    } else {
-      break;
+  // Unwrap block-scoped `namespace Foo.Bar { ... }` while skipping C# string literals
+  let i = 0;
+  while (i < result.length) {
+    const litEnd = scanCSharpStringLiteral(result, i);
+    if (litEnd !== -1) {
+      i = litEnd;
+      continue;
     }
+    if (
+      (i === 0 || !/[A-Za-z0-9_]/.test(result[i - 1]!)) &&
+      result.startsWith("namespace", i) &&
+      /\s/.test(result[i + 9] ?? "")
+    ) {
+      const m = /^namespace\s+[A-Za-z_][\w.]*\s*\{/.exec(result.slice(i));
+      if (m) {
+        const openBrace = i + m[0].length - 1;
+        const closeBrace = findMatchingDelimiter(result, openBrace, "{", "}", true);
+        if (closeBrace !== -1) {
+          const inner = result.slice(openBrace + 1, closeBrace);
+          result = result.slice(0, i) + inner + result.slice(closeBrace + 1);
+          continue;
+        }
+      }
+    }
+    i++;
   }
   return result;
 }
@@ -1290,6 +1413,11 @@ function collectReferencedCustomTypes(ref: TypeRef, out: Set<string>): void {
   const { node } = ref;
   if (node.kind === "custom") {
     out.add(node.name.toLowerCase());
+    if (node.typeArgs) {
+      for (const arg of node.typeArgs) {
+        collectReferencedCustomTypes(arg, out);
+      }
+    }
   } else if (node.kind === "array") {
     collectReferencedCustomTypes(node.element, out);
   } else if (node.kind === "dictionary") {
@@ -1660,9 +1788,10 @@ function parseSingleTsTypeNode(
     const closeBrace = findMatchingDelimiter(working, 0, "{", "}");
     if (closeBrace === working.length - 1) {
       const inner = working.slice(1, -1).trim();
+      const innerNoTrailingSemi = inner.replace(/;\s*$/, "").trim();
       const indexSigMatch =
-        /^\[\s*[A-Za-z_$][\w$]*\s*:\s*([^\]]+)\]\s*:\s*([\s\S]+)$/.exec(inner);
-      if (indexSigMatch && !inner.includes(";") && !inner.includes("\n")) {
+        /^\[\s*[A-Za-z_$][\w$]*\s*:\s*([^\]]+)\]\s*:\s*([\s\S]+)$/.exec(innerNoTrailingSemi);
+      if (indexSigMatch && !innerNoTrailingSemi.includes(";") && !innerNoTrailingSemi.includes("\n")) {
         const key = parseTsTypeExpression(indexSigMatch[1]!.trim(), false);
         const value = parseTsTypeExpression(indexSigMatch[2]!.trim(), false);
         return {
@@ -1682,7 +1811,7 @@ function parseSingleTsTypeNode(
     }
   }
 
-  // Handle generics `Array<T>`, `ReadonlyArray<T>`, `Record<K, V>`, `Map<K, V>`, `Set<T>`
+  // Handle generics `Array<T>`, `ReadonlyArray<T>`, `Record<K, V>`, `Map<K, V>`, `Set<T>`, and TS utility types
   const angleIdx = working.indexOf("<");
   if (angleIdx !== -1 && working.endsWith(">")) {
     const closeAngle = findMatchingDelimiter(working, angleIdx, "<", ">");
@@ -1711,6 +1840,21 @@ function parseSingleTsTypeNode(
         const value = parseTsTypeExpression(args[1]!, false);
         return {
           node: { kind: "dictionary", key, value },
+          nullable: false,
+          optional: optionalProp,
+          raw: originalRaw,
+        };
+      }
+
+      if (
+        container === "Partial" ||
+        container === "Required" ||
+        container === "Readonly" ||
+        container === "Pick" ||
+        container === "Omit"
+      ) {
+        return {
+          node: { kind: "custom", name: working },
           nullable: false,
           optional: optionalProp,
           raw: originalRaw,
@@ -2050,16 +2194,14 @@ function parseTypeScriptContract(source: string): ParsedContract {
     blockDeclRegex.lastIndex = closeBrace + 1;
   }
 
-  // Match `type Foo = { ... }` and `type Foo = A & { ... }` and `type Foo = "A" | "B"`
+  // Match `type Foo = { ... }`, `type Foo = A & B`, `type Foo = Partial<Pick<Base, ...>>`, and `type Foo = "A" | "B"`
+  const aliasEntries = new Map<string, { name: string; isExported: boolean; rhs: string }>();
   const typeAliasRegex =
     /\b(export\s+)?(?:declare\s+)?type\s+([A-Za-z_$][\w$]*)(?:\s*<[^>]*>)?\s*=\s*/g;
   while ((match = typeAliasRegex.exec(cleaned)) !== null) {
     const isExported = Boolean(match[1]);
     const name = match[2]!;
-    let cursor = match.index + match[0].length;
-    const fields: ParsedField[] = [];
-    const baseRefs: string[] = [];
-    let isObjectAlias = false;
+    const cursor = match.index + match[0].length;
     let rhsEnd = cursor;
 
     // Scan RHS respecting braces/angles/parens until `;` or top-level declaration keyword.
@@ -2120,53 +2262,165 @@ function parseTypeScriptContract(source: string): ParsedContract {
     }
 
     const rhs = cleaned.slice(cursor, rhsEnd).trim();
-    const intersections = splitTopLevel(rhs, "&");
-    for (const part of intersections) {
-      const trimmedPart = part.trim();
-      if (trimmedPart.startsWith("{") && trimmedPart.endsWith("}")) {
-        isObjectAlias = true;
-        fields.push(...parseTsObjectBodyFields(trimmedPart.slice(1, -1)));
-      } else if (/^[A-Za-z_$][\w$]*$/.test(trimmedPart)) {
-        baseRefs.push(trimmedPart.toLowerCase());
-      }
-    }
-
-    if (isObjectAlias) {
-      if (!namedTypes.has(name.toLowerCase())) {
-        namedTypes.set(name.toLowerCase(), {
-          name,
-          format: "typescript",
-          isAnonymousName: false,
-          isExported,
-          fields,
-          namedTypes,
-          definedEnums,
-        });
-      }
-      if (baseRefs.length > 0) {
-        extendsMap.set(name.toLowerCase(), baseRefs);
-      }
-    } else {
-      // Check if string/number enum alias like `type OrderStatus = "Pending" | "Paid"`
-      const unionMembers = splitTopLevel(rhs.replace(/^\|\s*/, ""), "|");
-      if (
-        unionMembers.length > 0 &&
-        unionMembers.every(
-          (m) =>
-            (m.startsWith('"') && m.endsWith('"')) ||
-            (m.startsWith("'") && m.endsWith("'")),
-        )
-      ) {
-        definedEnums.set(name.toLowerCase(), {
-          name,
-          members: unionMembers.map(unquoteString),
-        });
-      }
+    const unionMembers = splitTopLevel(rhs.replace(/^\|\s*/, ""), "|");
+    if (
+      unionMembers.length > 0 &&
+      unionMembers.every(
+        (m) =>
+          (m.startsWith('"') && m.endsWith('"')) ||
+          (m.startsWith("'") && m.endsWith("'")),
+      )
+    ) {
+      definedEnums.set(name.toLowerCase(), {
+        name,
+        members: unionMembers.map(unquoteString),
+      });
+    } else if (rhs.length > 0) {
+      aliasEntries.set(name.toLowerCase(), { name, isExported, rhs });
     }
     typeAliasRegex.lastIndex = rhsEnd + 1;
   }
 
+  // First merge inheritance on interfaces/classes before resolving utility/intersection type aliases
   mergeInheritedFields(namedTypes, extendsMap);
+
+  const resolveTsAliasExpr = (
+    rawExpr: string,
+    visiting: Set<string>,
+    referencedOut?: string[],
+  ): ParsedField[] => {
+    const expr = unwrapOuterParens(rawExpr);
+    if (!expr) return [];
+
+    const intersections = splitTopLevel(expr, "&");
+    if (intersections.length > 1) {
+      const mergedMap = new Map<string, ParsedField>();
+      for (const part of intersections) {
+        for (const f of resolveTsAliasExpr(part, visiting, referencedOut)) {
+          mergedMap.set(f.wireName.toLowerCase(), f);
+        }
+      }
+      return Array.from(mergedMap.values());
+    }
+
+    if (expr.startsWith("{") && expr.endsWith("}")) {
+      const closeBrace = findMatchingDelimiter(expr, 0, "{", "}");
+      if (closeBrace === expr.length - 1) {
+        return parseTsObjectBodyFields(expr.slice(1, -1));
+      }
+    }
+
+    const angleIdx = expr.indexOf("<");
+    if (angleIdx !== -1 && expr.endsWith(">")) {
+      const closeAngle = findMatchingDelimiter(expr, angleIdx, "<", ">");
+      if (closeAngle === expr.length - 1) {
+        const util = expr.slice(0, angleIdx).trim();
+        const args = splitTopLevel(expr.slice(angleIdx + 1, closeAngle), ",");
+        if (util === "Partial" && args.length === 1) {
+          return resolveTsAliasExpr(args[0]!, visiting, referencedOut).map((f) => ({
+            ...f,
+            typeRef: { ...f.typeRef, optional: true },
+          }));
+        }
+        if (util === "Required" && args.length === 1) {
+          return resolveTsAliasExpr(args[0]!, visiting, referencedOut).map((f) => ({
+            ...f,
+            typeRef: { ...f.typeRef, optional: false },
+          }));
+        }
+        if (util === "Readonly" && args.length === 1) {
+          return resolveTsAliasExpr(args[0]!, visiting, referencedOut);
+        }
+        if (util === "Pick" && args.length === 2) {
+          const keys = new Set(
+            splitTopLevel(args[1]!.replace(/^\|\s*/, ""), "|").map(unquoteString),
+          );
+          return resolveTsAliasExpr(args[0]!, visiting, referencedOut).filter(
+            (f) => keys.has(f.wireName) || keys.has(f.originalName),
+          );
+        }
+        if (util === "Omit" && args.length === 2) {
+          const keys = new Set(
+            splitTopLevel(args[1]!.replace(/^\|\s*/, ""), "|").map(unquoteString),
+          );
+          return resolveTsAliasExpr(args[0]!, visiting, referencedOut).filter(
+            (f) => !keys.has(f.wireName) && !keys.has(f.originalName),
+          );
+        }
+      }
+    }
+
+    if (/^[A-Za-z_$][\w$]*$/.test(expr)) {
+      const key = expr.toLowerCase();
+      if (referencedOut) referencedOut.push(key);
+      if (visiting.has(key)) return [];
+      const existing = namedTypes.get(key);
+      if (existing) return existing.fields;
+      const aliasDef = aliasEntries.get(key);
+      if (aliasDef) {
+        visiting.add(key);
+        const resolvedFields = resolveTsAliasExpr(aliasDef.rhs, visiting, referencedOut);
+        visiting.delete(key);
+        if (resolvedFields.length > 0) {
+          namedTypes.set(key, {
+            name: aliasDef.name,
+            format: "typescript",
+            isAnonymousName: false,
+            isExported: aliasDef.isExported,
+            fields: resolvedFields,
+            namedTypes,
+            definedEnums,
+          });
+        }
+        return resolvedFields;
+      }
+    }
+
+    return [];
+  };
+
+  for (const [key, aliasDef] of aliasEntries.entries()) {
+    if (namedTypes.has(key)) continue;
+    const refs: string[] = [];
+    const fields = resolveTsAliasExpr(aliasDef.rhs, new Set([key]), refs);
+    if (fields.length > 0 || refs.length > 0) {
+      namedTypes.set(key, {
+        name: aliasDef.name,
+        format: "typescript",
+        isAnonymousName: false,
+        isExported: aliasDef.isExported,
+        fields,
+        namedTypes,
+        definedEnums,
+      });
+      if (refs.length > 0) {
+        extendsMap.set(key, refs);
+      }
+    }
+  }
+
+  // Expand inline utility expressions on property types (e.g. `patch: Partial<UserDto>`)
+  const expandInlineUtilityType = (ref: TypeRef): void => {
+    if (ref.node.kind === "custom" && /^(?:Partial|Required|Readonly|Pick|Omit)\s*</.test(ref.node.name)) {
+      const resolved = resolveTsAliasExpr(ref.node.name, new Set<string>());
+      if (resolved.length > 0) {
+        ref.node = { kind: "object", fields: resolved };
+      }
+    } else if (ref.node.kind === "array") {
+      expandInlineUtilityType(ref.node.element);
+    } else if (ref.node.kind === "dictionary") {
+      expandInlineUtilityType(ref.node.value);
+    } else if (ref.node.kind === "union") {
+      for (const m of ref.node.members) expandInlineUtilityType(m);
+    } else if (ref.node.kind === "object") {
+      for (const f of ref.node.fields) expandInlineUtilityType(f.typeRef);
+    }
+  };
+  for (const contract of namedTypes.values()) {
+    for (const f of contract.fields) {
+      expandInlineUtilityType(f.typeRef);
+    }
+  }
 
   return selectPrimaryContract(
     namedTypes,
@@ -2724,14 +2978,101 @@ function formatTypeRefDisplay(ref: TypeRef, format: ConcreteFormat): string {
   return base;
 }
 
+function substituteGenericTypeRef(
+  ref: TypeRef,
+  substMap: Map<string, TypeRef>,
+): TypeRef {
+  const { node } = ref;
+  if (node.kind === "custom") {
+    const replacement = substMap.get(node.name.toLowerCase());
+    if (replacement && (!node.typeArgs || node.typeArgs.length === 0)) {
+      return {
+        node: replacement.node,
+        nullable: ref.nullable || replacement.nullable,
+        optional: ref.optional || replacement.optional,
+        raw: ref.nullable && !replacement.raw.endsWith("?") ? `${replacement.raw}?` : replacement.raw,
+      };
+    }
+    if (node.typeArgs && node.typeArgs.length > 0) {
+      return {
+        ...ref,
+        node: {
+          ...node,
+          typeArgs: node.typeArgs.map((a) => substituteGenericTypeRef(a, substMap)),
+        },
+      };
+    }
+    return ref;
+  }
+  if (node.kind === "array") {
+    return {
+      ...ref,
+      node: { kind: "array", element: substituteGenericTypeRef(node.element, substMap) },
+    };
+  }
+  if (node.kind === "dictionary") {
+    return {
+      ...ref,
+      node: {
+        kind: "dictionary",
+        key: substituteGenericTypeRef(node.key, substMap),
+        value: substituteGenericTypeRef(node.value, substMap),
+      },
+    };
+  }
+  if (node.kind === "union") {
+    return {
+      ...ref,
+      node: {
+        kind: "union",
+        members: node.members.map((m) => substituteGenericTypeRef(m, substMap)),
+      },
+    };
+  }
+  if (node.kind === "object") {
+    return {
+      ...ref,
+      node: {
+        kind: "object",
+        fields: node.fields.map((f) => ({
+          ...f,
+          typeRef: substituteGenericTypeRef(f.typeRef, substMap),
+        })),
+      },
+    };
+  }
+  return ref;
+}
+
+function instantiateGenericContract(
+  contract: ParsedContract,
+  typeArgs?: TypeRef[],
+): ParsedContract {
+  if (!contract.typeParams || contract.typeParams.length === 0 || !typeArgs || typeArgs.length === 0) {
+    return contract;
+  }
+  const substMap = new Map<string, TypeRef>();
+  for (let i = 0; i < contract.typeParams.length && i < typeArgs.length; i++) {
+    substMap.set(contract.typeParams[i]!.toLowerCase(), typeArgs[i]!);
+  }
+  return {
+    ...contract,
+    fields: contract.fields.map((f) => ({
+      ...f,
+      typeRef: substituteGenericTypeRef(f.typeRef, substMap),
+    })),
+  };
+}
+
 function resolveTypeNode(
   node: TypeNode,
   contract: ParsedContract,
 ): { node: TypeNode; resolvedContract?: ParsedContract; enumDef?: ParsedEnum } {
   if (node.kind === "custom") {
     const key = node.name.toLowerCase();
-    const resolvedContract = contract.namedTypes.get(key);
-    if (resolvedContract) {
+    const resolvedBase = contract.namedTypes.get(key);
+    if (resolvedBase) {
+      const resolvedContract = instantiateGenericContract(resolvedBase, node.typeArgs);
       return {
         node: { kind: "object", fields: resolvedContract.fields },
         resolvedContract,
@@ -2750,6 +3091,13 @@ function nextMismatchId(ctx: ComparisonContext): string {
   return `CG-${String(ctx.mismatchSeq).padStart(3, "0")}`;
 }
 
+function isCamelPascalEquivalent(a: string, b: string): boolean {
+  if (a === b) return true;
+  if (toCamelCase(a) === b || toPascalCase(a) === b) return true;
+  if (toCamelCase(b) === a || toPascalCase(b) === a) return true;
+  return false;
+}
+
 function matchFields(
   bFields: ParsedField[],
   fFields: ParsedField[],
@@ -2761,32 +3109,65 @@ function matchFields(
     [];
   const matchedFrontendIdx = new Set<number>();
 
+  const allByWire = new Map<string, number[]>();
+  const nonExplicitByWire = new Map<string, number[]>();
+  const nonExplicitByCamelOrPascal = new Map<string, number[]>();
+
+  const pushMap = (map: Map<string, number[]>, key: string, idx: number): void => {
+    let arr = map.get(key);
+    if (!arr) {
+      arr = [];
+      map.set(key, arr);
+    }
+    arr.push(idx);
+  };
+
+  const firstUnused = (arr: number[] | undefined): number => {
+    if (!arr) return -1;
+    for (let k = 0; k < arr.length; k++) {
+      if (!matchedFrontendIdx.has(arr[k]!)) return arr[k]!;
+    }
+    return -1;
+  };
+
+  for (let i = 0; i < fFields.length; i++) {
+    const ff = fFields[i]!;
+    pushMap(allByWire, ff.wireName, i);
+    if (!ff.hasExplicitJsonName) {
+      pushMap(nonExplicitByWire, ff.wireName, i);
+      if (crossLanguage) {
+        const camel = toCamelCase(ff.wireName);
+        const pascal = toPascalCase(ff.wireName);
+        pushMap(nonExplicitByCamelOrPascal, camel, i);
+        if (pascal !== camel) {
+          pushMap(nonExplicitByCamelOrPascal, pascal, i);
+        }
+      }
+    }
+  }
+
   for (const bf of bFields) {
     let foundIdx = -1;
 
     if (bf.hasExplicitJsonName) {
       // Respect [JsonPropertyName("...")] strictly by exact wire name.
-      foundIdx = fFields.findIndex(
-        (ff, idx) => !matchedFrontendIdx.has(idx) && ff.wireName === bf.wireName,
-      );
+      foundIdx = firstUnused(allByWire.get(bf.wireName));
     } else {
       // Exact wire name match first
-      foundIdx = fFields.findIndex(
-        (ff, idx) =>
-          !matchedFrontendIdx.has(idx) &&
-          !ff.hasExplicitJsonName &&
-          ff.wireName === bf.wireName,
-      );
+      foundIdx = firstUnused(nonExplicitByWire.get(bf.wireName));
 
-      // Cross-language PascalCase <-> camelCase normalized match
+      // Cross-language strict PascalCase <-> camelCase normalized match
       if (foundIdx === -1 && crossLanguage) {
-        const bNorm = bf.wireName.toLowerCase();
-        foundIdx = fFields.findIndex(
-          (ff, idx) =>
-            !matchedFrontendIdx.has(idx) &&
-            !ff.hasExplicitJsonName &&
-            ff.wireName.toLowerCase() === bNorm,
-        );
+        const candidates = [
+          firstUnused(nonExplicitByCamelOrPascal.get(bf.wireName)),
+          firstUnused(nonExplicitByWire.get(toCamelCase(bf.wireName))),
+          firstUnused(nonExplicitByWire.get(toPascalCase(bf.wireName))),
+        ];
+        for (const c of candidates) {
+          if (c !== -1 && (foundIdx === -1 || c < foundIdx)) {
+            foundIdx = c;
+          }
+        }
       }
     }
 
@@ -2964,7 +3345,9 @@ function compareTypeRefs(
     const nullOk = checkTopNullability
       ? checkNullability(fieldPath, bRef, fRef, bDisplay, fDisplay, ctx)
       : true;
-    // JSON object keys are always serialized as strings; allow string/number key equivalence for dict keys.
+    const bKeyRes = resolveTypeNode(bNode.key.node, ctx.backend);
+    const fKeyRes = resolveTypeNode(fNode.key.node, ctx.frontend);
+    // JSON object keys are always serialized as strings; allow string/number/enum key equivalence for dict keys.
     const keyCompatible =
       (bNode.key.node.kind === "primitive" &&
         fNode.key.node.kind === "primitive" &&
@@ -2977,7 +3360,17 @@ function compareTypeRefs(
             bNode.key.node.canonical === "string"))) ||
       (bNode.key.node.kind === "custom" &&
         fNode.key.node.kind === "custom" &&
-        bNode.key.node.name.toLowerCase() === fNode.key.node.name.toLowerCase());
+        bNode.key.node.name.toLowerCase() === fNode.key.node.name.toLowerCase()) ||
+      Boolean(
+        bKeyRes.enumDef &&
+          fKeyRes.node.kind === "primitive" &&
+          (fKeyRes.node.canonical === "string" || fKeyRes.node.canonical === "number"),
+      ) ||
+      Boolean(
+        fKeyRes.enumDef &&
+          bKeyRes.node.kind === "primitive" &&
+          (bKeyRes.node.canonical === "string" || bKeyRes.node.canonical === "number"),
+      );
 
     let keyOk = keyCompatible;
     if (!keyCompatible) {
@@ -3102,13 +3495,13 @@ function compareTypeRefs(
     return false;
   }
 
-  // Defined C# enum compared against JSON string/number wire representation
+  // Defined C#/TS enum compared against cross-language string/number/literal-union representation
   if (
     bNode.kind === "custom" &&
     bRes.enumDef &&
     fNode.kind === "primitive" &&
     (fNode.canonical === "string" || fNode.canonical === "number") &&
-    ctx.frontend.format === "json"
+    (ctx.frontend.format === "json" || ctx.crossLanguage)
   ) {
     if (checkTopNullability) {
       return checkNullability(fieldPath, bRef, fRef, bDisplay, fDisplay, ctx);
@@ -3120,7 +3513,7 @@ function compareTypeRefs(
     fRes.enumDef &&
     bNode.kind === "primitive" &&
     (bNode.canonical === "string" || bNode.canonical === "number") &&
-    ctx.backend.format === "json"
+    (ctx.backend.format === "json" || ctx.crossLanguage)
   ) {
     if (checkTopNullability) {
       return checkNullability(fieldPath, bRef, fRef, bDisplay, fDisplay, ctx);
@@ -3128,11 +3521,10 @@ function compareTypeRefs(
     return true;
   }
 
-  // Union vs compatible type
+  // Union vs compatible type (symmetric mutual coverage check)
   if (bNode.kind === "union" || fNode.kind === "union") {
     const bMembers = bNode.kind === "union" ? bNode.members : [bRef];
     const fMembers = fNode.kind === "union" ? fNode.members : [fRef];
-    // Compatible only if every backend member is accepted by at least one frontend member and vice-versa.
     const probeCtx: ComparisonContext = {
       ...ctx,
       mismatches: [],
@@ -3145,7 +3537,13 @@ function compareTypeRefs(
         return compareTypeRefs(fieldPath, bm, fm, probeCtx, false);
       }),
     );
-    if (bCovered) {
+    const fCovered = fMembers.every((fm) =>
+      bMembers.some((bm) => {
+        probeCtx.mismatches = [];
+        return compareTypeRefs(fieldPath, bm, fm, probeCtx, false);
+      }),
+    );
+    if (bCovered && fCovered) {
       if (checkTopNullability) {
         return checkNullability(fieldPath, bRef, fRef, bDisplay, fDisplay, ctx);
       }
@@ -3284,9 +3682,14 @@ function toTsTypeString(
       base = inlineFields ? `{ ${inlineFields} }` : "Record<string, unknown>";
     }
   } else if (node.kind === "custom") {
-    const resolved = sourceContract.namedTypes.get(node.name.toLowerCase());
-    if (resolved && nestedOut) {
-      const childName = sanitizeIdentifier(resolved.name, node.name);
+    const resolvedBase = sourceContract.namedTypes.get(node.name.toLowerCase());
+    if (resolvedBase && nestedOut) {
+      const resolved = instantiateGenericContract(resolvedBase, node.typeArgs);
+      const rawChildName =
+        node.typeArgs && node.typeArgs.length > 0
+          ? `${resolved.name}_${node.typeArgs.map((a) => sanitizeIdentifier(a.raw, "Item")).join("_")}`
+          : resolved.name;
+      const childName = sanitizeIdentifier(rawChildName, node.name);
       if (!nestedOut.has(childName)) {
         nestedOut.set(childName, "");
         nestedOut.set(
@@ -3300,6 +3703,8 @@ function toTsTypeString(
         );
       }
       base = childName;
+    } else if (node.typeArgs && node.typeArgs.length > 0) {
+      base = `${node.name}<${node.typeArgs.map((a) => toTsTypeString(a, sourceContract, nestedOut, hintName)).join(", ")}>`;
     } else {
       base = node.name;
     }
@@ -3342,6 +3747,37 @@ function renderTsInterfaceBlock(
   return `export interface ${interfaceName} {\n${lines.join("\n")}\n}`;
 }
 
+function collectEnumBlocksForTs(
+  fields: ParsedField[],
+  backend: ParsedContract,
+  frontend: ParsedContract,
+): string[] {
+  const refs = new Set<string>();
+  const visitedTypes = new Set<string>();
+  const scanFields = (flist: ParsedField[], owner: ParsedContract): void => {
+    for (const f of flist) {
+      collectReferencedCustomTypes(f.typeRef, refs);
+    }
+    for (const r of Array.from(refs)) {
+      if (visitedTypes.has(r)) continue;
+      visitedTypes.add(r);
+      const nt = owner.namedTypes.get(r);
+      if (nt) scanFields(nt.fields, owner);
+    }
+  };
+  scanFields(fields, backend);
+
+  const blocks: string[] = [];
+  for (const key of refs) {
+    const enumDef = backend.definedEnums.get(key) ?? frontend.definedEnums.get(key);
+    if (enumDef && enumDef.members.length > 0) {
+      const unionLit = enumDef.members.map((m) => JSON.stringify(m)).join(" | ");
+      blocks.push(`export type ${enumDef.name} = ${unionLit};`);
+    }
+  }
+  return blocks;
+}
+
 function generateTypescriptPatch(
   backend: ParsedContract,
   frontend: ParsedContract,
@@ -3354,6 +3790,7 @@ function generateTypescriptPatch(
   );
   const nestedOut = new Map<string, string>();
   nestedOut.set(targetName, "");
+  const enumBlocks = collectEnumBlocksForTs(backend.fields, backend, frontend);
   const mainBlock = renderTsInterfaceBlock(
     targetName,
     backend.fields,
@@ -3363,7 +3800,24 @@ function generateTypescriptPatch(
   const childBlocks = Array.from(nestedOut.values()).filter(
     (block) => block.length > 0,
   );
-  return [...childBlocks, mainBlock].join("\n\n");
+  return [...enumBlocks, ...childBlocks, mainBlock].join("\n\n");
+}
+
+const CSHARP_RESERVED_KEYWORDS = new Set([
+  "abstract", "as", "base", "bool", "break", "byte", "case", "catch", "char", "checked",
+  "class", "const", "continue", "decimal", "default", "delegate", "do", "double", "else",
+  "enum", "event", "explicit", "extern", "false", "finally", "fixed", "float", "for",
+  "foreach", "goto", "if", "implicit", "in", "int", "interface", "internal", "is", "lock",
+  "long", "namespace", "new", "null", "object", "operator", "out", "override", "params",
+  "private", "protected", "public", "readonly", "ref", "return", "sbyte", "sealed",
+  "short", "sizeof", "stackalloc", "static", "string", "struct", "switch", "this",
+  "throw", "true", "try", "typeof", "uint", "ulong", "unchecked", "unsafe", "ushort",
+  "using", "virtual", "void", "volatile", "while",
+]);
+
+function escapeCSharpIdent(name: string): string {
+  const clean = name.startsWith("@") ? name.slice(1) : name;
+  return CSHARP_RESERVED_KEYWORDS.has(clean) ? `@${clean}` : clean;
 }
 
 function registerCSharpNestedTypes(
@@ -3379,9 +3833,19 @@ function registerCSharpNestedTypes(
     registerCSharpNestedTypes(node.key, sourceContract, nestedOut);
     registerCSharpNestedTypes(node.value, sourceContract, nestedOut);
   } else if (node.kind === "custom") {
-    const resolved = sourceContract.namedTypes.get(node.name.toLowerCase());
-    if (resolved) {
-      const childName = sanitizeIdentifier(resolved.name, node.name);
+    if (node.typeArgs) {
+      for (const arg of node.typeArgs) {
+        registerCSharpNestedTypes(arg, sourceContract, nestedOut);
+      }
+    }
+    const resolvedBase = sourceContract.namedTypes.get(node.name.toLowerCase());
+    if (resolvedBase) {
+      const resolved = instantiateGenericContract(resolvedBase, node.typeArgs);
+      const rawChildName =
+        node.typeArgs && node.typeArgs.length > 0
+          ? `${resolved.name}_${node.typeArgs.map((a) => sanitizeIdentifier(a.raw, "Item")).join("_")}`
+          : resolved.name;
+      const childName = sanitizeIdentifier(rawChildName, node.name);
       if (!nestedOut.has(childName)) {
         nestedOut.set(childName, "");
         nestedOut.set(
@@ -3430,9 +3894,15 @@ function toCSharpTypeString(
   if (sourceContract.format === "csharp") {
     registerCSharpNestedTypes(ref, sourceContract, nestedOut);
     if (node.kind === "custom") {
-      return isNullable && !ref.raw.trim().endsWith("?")
+      if (node.typeArgs && node.typeArgs.length > 0 && sourceContract.namedTypes.has(node.name.toLowerCase())) {
+        const rawChildName = `${node.name}_${node.typeArgs.map((a) => sanitizeIdentifier(a.raw, "Item")).join("_")}`;
+        const childName = sanitizeIdentifier(rawChildName, node.name);
+        return isNullable ? `${childName}?` : childName;
+      }
+      const trimmedRaw = ref.raw.trim();
+      return isNullable && !trimmedRaw.endsWith("?")
         ? `${node.name}?`
-        : ref.raw.trim();
+        : trimmedRaw;
     }
     if (
       node.kind === "primitive" ||
@@ -3443,7 +3913,7 @@ function toCSharpTypeString(
       if (
         isNullable &&
         !rawTrimmed.endsWith("?") &&
-        !rawTrimmed.startsWith("Nullable<")
+        !/^(?:global::)?(?:System\.)?Nullable\s*</i.test(rawTrimmed)
       ) {
         return `${rawTrimmed}?`;
       }
@@ -3506,9 +3976,14 @@ function toCSharpTypeString(
       base = childName;
     }
   } else if (node.kind === "custom") {
-    const resolved = sourceContract.namedTypes.get(node.name.toLowerCase());
-    if (resolved && nestedOut) {
-      const childName = sanitizeIdentifier(resolved.name, node.name);
+    const resolvedBase = sourceContract.namedTypes.get(node.name.toLowerCase());
+    if (resolvedBase && nestedOut) {
+      const resolved = instantiateGenericContract(resolvedBase, node.typeArgs);
+      const rawChildName =
+        node.typeArgs && node.typeArgs.length > 0
+          ? `${resolved.name}_${node.typeArgs.map((a) => sanitizeIdentifier(a.raw, "Item")).join("_")}`
+          : resolved.name;
+      const childName = sanitizeIdentifier(rawChildName, node.name);
       if (!nestedOut.has(childName)) {
         nestedOut.set(childName, "");
         nestedOut.set(
@@ -3522,6 +3997,8 @@ function toCSharpTypeString(
         );
       }
       base = childName;
+    } else if (sourceContract.definedEnums.has(node.name.toLowerCase())) {
+      base = sourceContract.definedEnums.get(node.name.toLowerCase())!.name;
     } else {
       base = sanitizeIdentifier(node.name, "CustomDto");
     }
@@ -3562,11 +4039,12 @@ function renderCSharpRecordBlock(
     return `public record ${recordName}();`;
   }
 
-  const paramLines = combined.map(({ field, source, addedFromFrontend }) => {
-    const pascalName =
+  const preparedParams = combined.map(({ field, source, addedFromFrontend }) => {
+    const rawParamName =
       source.format === "csharp"
         ? field.originalName
         : toPascalCase(field.originalName);
+    const paramIdent = escapeCSharpIdent(rawParamName);
     const wire = field.hasExplicitJsonName
       ? field.wireName
       : source.format === "csharp"
@@ -3574,7 +4052,7 @@ function renderCSharpRecordBlock(
         : field.wireName;
 
     const needsAttr =
-      field.hasExplicitJsonName || toCamelCase(pascalName) !== wire;
+      field.hasExplicitJsonName || toCamelCase(rawParamName) !== wire;
     const attrPrefix = needsAttr
       ? `[property: JsonPropertyName(${JSON.stringify(wire)})] `
       : "";
@@ -3583,7 +4061,7 @@ function renderCSharpRecordBlock(
       field.typeRef,
       source,
       nestedOut,
-      pascalName,
+      rawParamName,
     );
 
     let defaultSuffix = "";
@@ -3599,10 +4077,19 @@ function renderCSharpRecordBlock(
       defaultSuffix = " = null";
     }
 
-    return `    ${attrPrefix}${csType} ${pascalName}${defaultSuffix}`;
+    return {
+      hasDefault: defaultSuffix.length > 0,
+      line: `    ${attrPrefix}${csType} ${paramIdent}${defaultSuffix}`,
+    };
   });
 
-  return `public record ${recordName}(\n${paramLines.join(",\n")}\n);`;
+  // Enforce C# CS1737: required parameters must precede parameters with default values
+  const orderedParams = [
+    ...preparedParams.filter((p) => !p.hasDefault),
+    ...preparedParams.filter((p) => p.hasDefault),
+  ];
+
+  return `public record ${recordName}(\n${orderedParams.map((p) => p.line).join(",\n")}\n);`;
 }
 
 function generateCSharpPatch(
@@ -3633,7 +4120,37 @@ function generateCSharpPatch(
   const childRecords = Array.from(nestedOut.values()).filter(
     (block) => block.length > 0,
   );
-  const allBlocks = [...childRecords, mainRecord].join("\n\n");
+
+  // Collect referenced enums from both backend and extra frontend fields
+  const refs = new Set<string>();
+  const visitedTypes = new Set<string>();
+  const scanFields = (flist: ParsedField[], owner: ParsedContract): void => {
+    for (const f of flist) collectReferencedCustomTypes(f.typeRef, refs);
+    for (const r of Array.from(refs)) {
+      if (visitedTypes.has(r)) continue;
+      visitedTypes.add(r);
+      const nt = owner.namedTypes.get(r);
+      if (nt) scanFields(nt.fields, owner);
+    }
+  };
+  scanFields(backend.fields, backend);
+  scanFields(extraFrontendFields.map((e) => e.field), frontend);
+
+  const enumBlocks: string[] = [];
+  for (const key of refs) {
+    const enumDef = backend.definedEnums.get(key) ?? frontend.definedEnums.get(key);
+    if (enumDef && enumDef.members.length > 0) {
+      enumBlocks.push(
+        `public enum ${enumDef.name}\n{\n${enumDef.members.map((m) => `    ${m}`).join(",\n")}\n}`,
+      );
+    }
+  }
+
+  const allBlocks = [...enumBlocks, ...childRecords, mainRecord].join("\n\n");
+  const needsSystemUsing =
+    /\b(?:Guid|DateTimeOffset|DateTime|DateOnly|TimeOnly|TimeSpan|Uri|Nullable)\b/.test(
+      allBlocks,
+    );
   const needsJsonUsing = allBlocks.includes("JsonPropertyName");
   const needsCollectionsUsing =
     allBlocks.includes("List<") ||
@@ -3642,6 +4159,7 @@ function generateCSharpPatch(
     allBlocks.includes("IEnumerable<");
 
   const usings: string[] = [];
+  if (needsSystemUsing) usings.push("using System;");
   if (needsCollectionsUsing) usings.push("using System.Collections.Generic;");
   if (needsJsonUsing) usings.push("using System.Text.Json.Serialization;");
 
@@ -3716,6 +4234,15 @@ function computeCompatibilityScore(mismatches: ContractMismatch[]): number {
 export function compareContracts(
   input: ContractGuardInput,
 ): ContractGuardResult {
+  if (
+    typeof input.backendSource !== "string" ||
+    input.backendSource.trim().length === 0 ||
+    typeof input.frontendSource !== "string" ||
+    input.frontendSource.trim().length === 0
+  ) {
+    throw new Error("Both backendSource and frontendSource must be non-empty.");
+  }
+
   const backend = parseContractSource(
     input.backendSource,
     input.backendFormat,

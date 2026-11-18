@@ -34,6 +34,7 @@ interface PrCommandOptions {
 interface ForgeCommandOptions {
   name?: string;
   maxLen?: string;
+  namespace?: string;
   dialect: "postgres" | "sqlserver" | "both";
   outDir?: string;
   json?: boolean;
@@ -92,6 +93,37 @@ function readRequiredFile(filePath: string, label: string): string {
   return fs.readFileSync(resolved, "utf8");
 }
 
+function looksLikeFilePath(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed || /[\r\n]/.test(trimmed)) {
+    return false;
+  }
+  if (/^(?:\.\.?[\\/]|\/(?![*])|[A-Za-z]:[\\/])/.test(trimmed)) {
+    return true;
+  }
+  if (/^https?:\/\//i.test(trimmed) || /\/\*|\*\//.test(trimmed)) {
+    return false;
+  }
+  if (
+    !/\s/.test(trimmed) &&
+    (/\.(?:sql|log|txt|trace|json|cs|ts|diff|patch)$/i.test(trimmed) ||
+      (/[\\/]/.test(trimmed) && !/[=();'"*?:]/.test(trimmed)))
+  ) {
+    return true;
+  }
+  if (
+    /[\\/]/.test(trimmed) &&
+    /\.(?:sql|log|txt|trace|json|cs|ts|diff|patch)$/i.test(trimmed) &&
+    !/[=();'"*?]/.test(trimmed) &&
+    !/^(?:SELECT|INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|WITH|EXPLAIN|MERGE|EXEC|CALL|Error|System\.|TypeError|ReferenceError)\b/i.test(
+      trimmed
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function readFileOrRawInput(inputOrPath: string): string {
   const resolved = path.resolve(inputOrPath);
   if (fs.existsSync(resolved)) {
@@ -99,6 +131,10 @@ function readFileOrRawInput(inputOrPath: string): string {
     if (stat.isFile()) {
       return fs.readFileSync(resolved, "utf8");
     }
+    throw new Error(`Input path exists and is not a regular file: ${resolved}`);
+  }
+  if (looksLikeFilePath(inputOrPath)) {
+    throw new Error(`Input file not found: ${resolved}`);
   }
   return inputOrPath;
 }
@@ -127,12 +163,118 @@ function printSection(title: string, content: string): void {
   console.log(content.trimEnd());
 }
 
-function upsertMcpJson(
+function stripJsonCommentsAndTrailingCommas(raw: string): string {
+  // Pass 1: strip // line comments and /* */ block comments outside string literals
+  let noComments = "";
+  let inString = false;
+  let i = 0;
+
+  while (i < raw.length) {
+    const ch = raw[i];
+    const next = raw[i + 1];
+
+    if (inString) {
+      noComments += ch;
+      if (ch === "\\" && i + 1 < raw.length) {
+        noComments += raw[i + 1];
+        i += 2;
+        continue;
+      }
+      if (ch === '"') {
+        inString = false;
+      }
+      i++;
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      noComments += ch;
+      i++;
+      continue;
+    }
+
+    if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < raw.length && raw[i] !== "\n" && raw[i] !== "\r") {
+        i++;
+      }
+      continue;
+    }
+
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < raw.length && !(raw[i] === "*" && raw[i + 1] === "/")) {
+        if (raw[i] === "\n" || raw[i] === "\r") {
+          noComments += raw[i];
+        }
+        i++;
+      }
+      if (i >= raw.length) {
+        throw new Error("Unterminated /* */ block comment in JSONC.");
+      }
+      i += 2;
+      continue;
+    }
+
+    noComments += ch;
+    i++;
+  }
+
+  // Pass 2: strip trailing commas before } or ] outside string literals
+  let out = "";
+  inString = false;
+  for (let j = 0; j < noComments.length; j++) {
+    const ch = noComments[j];
+    if (inString) {
+      out += ch;
+      if (ch === "\\" && j + 1 < noComments.length) {
+        out += noComments[j + 1];
+        j++;
+        continue;
+      }
+      if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+
+    if (ch === ",") {
+      let k = j + 1;
+      while (k < noComments.length && /\s/.test(noComments[k])) {
+        k++;
+      }
+      if (k < noComments.length && (noComments[k] === "}" || noComments[k] === "]")) {
+        continue;
+      }
+    }
+
+    out += ch;
+  }
+
+  return out;
+}
+
+interface PreparedFileWrite {
+  filePath: string;
+  content: string;
+  status: "created" | "updated" | "appended";
+}
+
+function prepareMcpJsonWrite(
   targetDir: string,
   distIndexPath: string,
-): { filePath: string; status: "created" | "updated" } {
+): PreparedFileWrite {
   const vscodeDir = path.join(targetDir, ".vscode");
-  fs.mkdirSync(vscodeDir, { recursive: true });
+  if (fs.existsSync(vscodeDir) && !fs.statSync(vscodeDir).isDirectory()) {
+    throw new Error(`.vscode path exists and is not a directory: ${vscodeDir}`);
+  }
 
   const mcpJsonPath = path.join(vscodeDir, "mcp.json");
   const existed = fs.existsSync(mcpJsonPath);
@@ -144,11 +286,15 @@ function upsertMcpJson(
   let config: Record<string, unknown> = {};
 
   if (existed) {
-    const raw = fs.readFileSync(mcpJsonPath, "utf8").trim();
+    if (!fs.statSync(mcpJsonPath).isFile()) {
+      throw new Error(`Expected ${mcpJsonPath} to be a regular file.`);
+    }
+    const raw = fs.readFileSync(mcpJsonPath, "utf8").replace(/^\uFEFF/, "").trim();
     if (raw.length > 0) {
       let parsed: unknown;
       try {
-        parsed = JSON.parse(raw);
+        const normalized = stripJsonCommentsAndTrailingCommas(raw).trim();
+        parsed = normalized.length > 0 ? JSON.parse(normalized) : {};
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err);
         throw new Error(`Invalid JSON in existing ${mcpJsonPath}: ${msg}`);
@@ -158,6 +304,13 @@ function upsertMcpJson(
       }
       config = { ...parsed };
     }
+  }
+
+  if (config.servers !== undefined && !isPlainObject(config.servers)) {
+    throw new Error(`Expected 'servers' to be a JSON object in ${mcpJsonPath}`);
+  }
+  if (config.mcpServers !== undefined && !isPlainObject(config.mcpServers)) {
+    throw new Error(`Expected 'mcpServers' to be a JSON object in ${mcpJsonPath}`);
   }
 
   const hasServers = isPlainObject(config.servers);
@@ -183,9 +336,9 @@ function upsertMcpJson(
     };
   }
 
-  fs.writeFileSync(mcpJsonPath, `${JSON.stringify(config, null, 2)}\n`, "utf8");
   return {
     filePath: mcpJsonPath,
+    content: `${JSON.stringify(config, null, 2)}\n`,
     status: existed ? "updated" : "created",
   };
 }
@@ -204,13 +357,16 @@ This project has **dev-cortex** configured in \`.vscode/mcp.json\`. Use these 5 
 ${RULES_END_MARKER}`;
 }
 
-function upsertDelimitedRulesFile(
+function prepareDelimitedRulesWrite(
   filePath: string,
   block: string,
-): "created" | "appended" | "updated" {
+): PreparedFileWrite {
   if (!fs.existsSync(filePath)) {
-    fs.writeFileSync(filePath, `${block}\n`, "utf8");
-    return "created";
+    return {
+      filePath,
+      content: `${block}\n`,
+      status: "created",
+    };
   }
 
   const stat = fs.statSync(filePath);
@@ -220,28 +376,44 @@ function upsertDelimitedRulesFile(
 
   const existing = fs.readFileSync(filePath, "utf8");
   const startIdx = existing.indexOf(RULES_START_MARKER);
+  if (startIdx === -1 && existing.includes(RULES_END_MARKER)) {
+    throw new Error(`Found ${RULES_END_MARKER} without matching ${RULES_START_MARKER} in ${filePath}`);
+  }
   const endIdx =
     startIdx !== -1
       ? existing.indexOf(RULES_END_MARKER, startIdx + RULES_START_MARKER.length)
       : -1;
+
+  if (startIdx !== -1 && endIdx === -1) {
+    throw new Error(`Found ${RULES_START_MARKER} without matching ${RULES_END_MARKER} in ${filePath}`);
+  }
 
   if (startIdx !== -1 && endIdx !== -1) {
     const before = existing.slice(0, startIdx);
     const after = existing.slice(endIdx + RULES_END_MARKER.length);
     const merged = `${before}${block}${after}`;
     const normalized = merged.endsWith("\n") ? merged : `${merged}\n`;
-    fs.writeFileSync(filePath, normalized, "utf8");
-    return "updated";
+    return {
+      filePath,
+      content: normalized,
+      status: "updated",
+    };
   }
 
   if (existing.trim().length === 0) {
-    fs.writeFileSync(filePath, `${block}\n`, "utf8");
-    return "appended";
+    return {
+      filePath,
+      content: `${block}\n`,
+      status: "appended",
+    };
   }
 
   const trimmedEnd = existing.replace(/[ \t]*(\r?\n)+$/, "");
-  fs.writeFileSync(filePath, `${trimmedEnd}\n\n${block}\n`, "utf8");
-  return "appended";
+  return {
+    filePath,
+    content: `${trimmedEnd}\n\n${block}\n`,
+    status: "appended",
+  };
 }
 
 function handleInit(targetDirArg?: string): void {
@@ -250,26 +422,32 @@ function handleInit(targetDirArg?: string): void {
   if (fs.existsSync(targetDir) && !fs.statSync(targetDir).isDirectory()) {
     throw new Error(`Target path is not a directory: ${targetDir}`);
   }
-  fs.mkdirSync(targetDir, { recursive: true });
 
   const distIndexPath = resolveDistIndexPath();
-  const mcpResult = upsertMcpJson(targetDir, distIndexPath);
+  const mcpPlan = prepareMcpJsonWrite(targetDir, distIndexPath);
   const rulesBlock = buildDevCortexRulesBlock();
 
   const rulesFiles = [".antigravityrules", ".cursorrules"] as const;
-  const ruleResults = rulesFiles.map((filename) => {
-    const fullPath = path.join(targetDir, filename);
-    const status = upsertDelimitedRulesFile(fullPath, rulesBlock);
-    return { filename, status };
-  });
+  const rulePlans = rulesFiles.map((filename) => ({
+    filename,
+    plan: prepareDelimitedRulesWrite(path.join(targetDir, filename), rulesBlock),
+  }));
+
+  // Commit all validated changes only after every target file passes validation
+  fs.mkdirSync(targetDir, { recursive: true });
+  fs.mkdirSync(path.dirname(mcpPlan.filePath), { recursive: true });
+  fs.writeFileSync(mcpPlan.filePath, mcpPlan.content, "utf8");
+  for (const item of rulePlans) {
+    fs.writeFileSync(item.plan.filePath, item.plan.content, "utf8");
+  }
 
   console.log("=== Dev Cortex MCP Initialized ===");
   console.log(`Target Project   : ${targetDir}`);
   console.log(`MCP Server Entry : ${distIndexPath}`);
   console.log("Updated Files    :");
-  console.log(`  - ${path.relative(targetDir, mcpResult.filePath)} (${mcpResult.status})`);
-  for (const item of ruleResults) {
-    console.log(`  - ${item.filename} (${item.status})`);
+  console.log(`  - ${path.relative(targetDir, mcpPlan.filePath)} (${mcpPlan.status})`);
+  for (const item of rulePlans) {
+    console.log(`  - ${item.filename} (${item.plan.status})`);
   }
 }
 
@@ -296,11 +474,23 @@ async function handlePr(
     resolvedTargetDir = process.cwd();
   }
 
+  let baseBranch: string | undefined;
+  if (options.base !== undefined) {
+    const trimmedBase = options.base.trim();
+    if (trimmedBase.length === 0) {
+      throw new Error("Base branch must not be empty.");
+    }
+    if (trimmedBase.startsWith("-")) {
+      throw new Error("Base branch must not start with '-'.");
+    }
+    baseBranch = trimmedBase;
+  }
+
   const result = auditPrDiff({
     targetDir: resolvedTargetDir,
     diffText,
     stagedOnly: Boolean(options.staged),
-    baseBranch: options.base,
+    baseBranch,
   });
 
   if (options.json) {
@@ -340,7 +530,7 @@ async function handlePr(
 }
 
 function sanitizeFilenameBase(value: string, fallback: string): string {
-  const cleaned = value.replace(/[^a-zA-Z0-9_.-]/g, "_").replace(/^_+|_+$/g, "");
+  const cleaned = value.replace(/[^a-zA-Z0-9_.-]/g, "_").replace(/^[_.]+|[_.]+$/g, "");
   return cleaned.length > 0 ? cleaned : fallback;
 }
 
@@ -359,13 +549,14 @@ async function handleForge(
 
   const maxStringLengthDefault =
     options.maxLen !== undefined
-      ? parseIntegerOption(options.maxLen, "--max-len", 1)
+      ? parseIntegerOption(options.maxLen, "--max-len", 1, 65535)
       : undefined;
 
   const result = forgePolyglotArtifacts({
     inputSource,
-    entityName: options.name,
+    entityName: options.name?.trim() || undefined,
     maxStringLengthDefault,
+    namespace: options.namespace?.trim() || undefined,
     dialect: options.dialect,
   });
 
@@ -552,21 +743,27 @@ async function handleAutopsy(
 
   let projectRoot: string | undefined;
   if (options.root !== undefined) {
-    projectRoot = path.resolve(options.root);
-    if (!fs.existsSync(projectRoot) || !fs.statSync(projectRoot).isDirectory()) {
-      throw new Error(`Project root directory not found: ${projectRoot}`);
+    const candidateRoot = path.resolve(options.root);
+    if (!fs.existsSync(candidateRoot) || !fs.statSync(candidateRoot).isDirectory()) {
+      throw new Error(`Project root directory not found: ${candidateRoot}`);
     }
+    const realRoot = fs.realpathSync(candidateRoot);
+    if (path.parse(realRoot).root === realRoot) {
+      throw new Error("Project root cannot be a filesystem root directory.");
+    }
+    projectRoot = realRoot;
   }
 
   const contextRadius =
     options.radius !== undefined
-      ? parseIntegerOption(options.radius, "--radius", 0, 200)
+      ? parseIntegerOption(options.radius, "--radius", 0, 50)
       : undefined;
 
   const result = performErrorAutopsy({
     stackTrace,
     projectRoot,
     contextRadius,
+    allowArbitraryFileReads: false,
   });
 
   if (options.json) {
@@ -722,6 +919,7 @@ function buildProgram(): Command {
     .argument("<inputFile>", "Path to JSON sample or SQL CREATE TABLE DDL file (or '-' for stdin)")
     .option("--name <EntityName>", "Override generated entity name")
     .option("--max-len <number>", "Default max string length for VARCHAR/ERP sanitizer")
+    .option("--namespace <namespace>", "Optional .NET namespace for generated C# artifacts")
     .addOption(
       new Option("--dialect <dialect>", "Target SQL dialect for generated DDL")
         .choices(["postgres", "sqlserver", "both"])

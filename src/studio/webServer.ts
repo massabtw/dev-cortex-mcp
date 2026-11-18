@@ -1,4 +1,6 @@
+import * as fs from "node:fs";
 import http from "node:http";
+import * as path from "node:path";
 import { auditPrDiff, type PrGatekeeperInput } from "../core/prGatekeeper.js";
 import {
   forgePolyglotArtifacts,
@@ -32,6 +34,11 @@ export interface WebStudioHandle {
 const DEFAULT_PORT = 4321;
 const DEFAULT_HOST = "127.0.0.1";
 const MAX_BODY_BYTES = 2 * 1024 * 1024; // 2MB
+const MAX_EXCESS_DRAIN_BYTES = 4 * 1024 * 1024; // Bounded drain cap after 413
+const EXCESS_DRAIN_TIMEOUT_MS = 500;
+const BODY_READ_TIMEOUT_MS = 15_000;
+const STUDIO_CSP =
+  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 class HttpError extends Error {
   public readonly statusCode: number;
@@ -131,53 +138,205 @@ function optionalEnum<T extends string>(
 
 function isUserInputError(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
-  return /^(?:Invalid JSON|Unable to detect input format|Could not find a valid CREATE TABLE|Unbalanced parentheses|Failed to parse JSON|JSON .*inputSource must|PolyglotForgeInput|inputSource cannot be empty)/i.test(
+  return /^(?:Invalid JSON|Unable to detect input format|Could not find a valid CREATE TABLE|Unbalanced parentheses|Failed to parse JSON|JSON .*inputSource must|PolyglotForgeInput|inputSource cannot be empty|Target directory|baseBranch|Invalid base branch|diffText must|Failed to diff|Failed to read staged git diff|Failed to execute git diff)/i.test(
     err.message
   );
 }
 
-function setCommonHeaders(res: http.ServerResponse): void {
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Accept");
+function isLocalHostname(hostname: string, boundHost: string): boolean {
+  const lower = hostname.toLowerCase();
+  if (
+    lower === "127.0.0.1" ||
+    lower === "localhost" ||
+    lower === "::1" ||
+    lower === "[::1]"
+  ) {
+    return true;
+  }
+  const boundLower = boundHost.toLowerCase();
+  if (boundLower !== "0.0.0.0" && boundLower !== "::") {
+    return lower === boundLower || lower === `[${boundLower}]`;
+  }
+  return false;
+}
+
+function validateHostHeader(
+  hostHeader: string | undefined,
+  boundHost: string,
+  boundPort: number
+): boolean {
+  if (typeof hostHeader !== "string" || hostHeader.trim().length === 0) {
+    return false;
+  }
+  const match = /^(\[[^\]]+\]|[^:\s]+)(?::(\d+))?$/.exec(hostHeader.trim());
+  if (!match) {
+    return false;
+  }
+  const hostname = match[1];
+  const portPart = match[2];
+  if (!isLocalHostname(hostname, boundHost)) {
+    return false;
+  }
+  if (portPart !== undefined && Number(portPart) !== boundPort) {
+    return false;
+  }
+  return true;
+}
+
+function resolveAllowedOrigin(
+  req: http.IncomingMessage,
+  boundHost: string,
+  boundPort: number
+): { ok: true; allowedOrigin?: string } | { ok: false } {
+  const secFetchSite = req.headers["sec-fetch-site"];
+  if (typeof secFetchSite === "string" && secFetchSite.trim().toLowerCase() === "cross-site") {
+    return { ok: false };
+  }
+
+  const originHeader = req.headers.origin;
+  if (originHeader === undefined) {
+    return { ok: true, allowedOrigin: undefined };
+  }
+  if (typeof originHeader !== "string" || originHeader.trim().length === 0) {
+    return { ok: false };
+  }
+
+  try {
+    const parsedOrigin = new URL(originHeader);
+    if (parsedOrigin.protocol !== "http:") {
+      return { ok: false };
+    }
+    if (
+      parsedOrigin.username !== "" ||
+      parsedOrigin.password !== "" ||
+      parsedOrigin.pathname !== "/" ||
+      parsedOrigin.search !== "" ||
+      parsedOrigin.hash !== ""
+    ) {
+      return { ok: false };
+    }
+    if (!isLocalHostname(parsedOrigin.hostname, boundHost)) {
+      return { ok: false };
+    }
+    const originPort = parsedOrigin.port ? Number(parsedOrigin.port) : 80;
+    if (originPort !== boundPort) {
+      return { ok: false };
+    }
+    return { ok: true, allowedOrigin: parsedOrigin.origin };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function setCommonHeaders(
+  res: http.ServerResponse,
+  allowedOrigin?: string
+): void {
+  res.setHeader("Vary", "Origin");
+  if (allowedOrigin) {
+    res.setHeader("Access-Control-Allow-Origin", allowedOrigin);
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Accept");
+  }
   res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("Cache-Control", "no-store");
+}
+
+function setHtmlHeaders(
+  res: http.ServerResponse,
+  allowedOrigin?: string
+): void {
+  setCommonHeaders(res, allowedOrigin);
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
+  res.setHeader("Content-Security-Policy", STUDIO_CSP);
 }
 
 function sendJson(
   res: http.ServerResponse,
   statusCode: number,
   payload: unknown,
+  allowedOrigin?: string,
   closeConnection = false
 ): void {
   if (res.writableEnded) return;
   const body = JSON.stringify(payload);
-  setCommonHeaders(res);
+  setCommonHeaders(res, allowedOrigin);
   res.statusCode = statusCode;
   res.setHeader("Content-Type", "application/json; charset=utf-8");
-  res.setHeader("Cache-Control", "no-store");
   if (closeConnection) {
     res.setHeader("Connection", "close");
   }
   res.end(body);
 }
 
-function sendHtml(res: http.ServerResponse, html: string): void {
+function sendHtml(
+  res: http.ServerResponse,
+  html: string,
+  allowedOrigin?: string
+): void {
   if (res.writableEnded) return;
-  setCommonHeaders(res);
+  setHtmlHeaders(res, allowedOrigin);
   res.statusCode = 200;
-  res.setHeader("Content-Type", "text/html; charset=utf-8");
-  res.setHeader("Cache-Control", "no-store");
   res.end(html);
+}
+
+function drainExcessRequestBody(
+  req: http.IncomingMessage,
+  res: http.ServerResponse
+): void {
+  let excessBytes = 0;
+  let finished = false;
+
+  const stopDraining = (): void => {
+    if (finished) return;
+    finished = true;
+    clearTimeout(drainTimer);
+    req.off("data", onExcessData);
+    req.off("end", stopDraining);
+    req.off("close", stopDraining);
+    req.off("error", stopDraining);
+
+    const closeSocket = (): void => {
+      if (!req.destroyed) {
+        req.destroy();
+      }
+    };
+    if (res.writableFinished) {
+      closeSocket();
+    } else {
+      res.once("finish", closeSocket);
+    }
+  };
+
+  const onExcessData = (chunk: Buffer | string): void => {
+    excessBytes += typeof chunk === "string" ? Buffer.byteLength(chunk, "utf8") : chunk.length;
+    if (excessBytes > MAX_EXCESS_DRAIN_BYTES) {
+      stopDraining();
+    }
+  };
+
+  const drainTimer = setTimeout(stopDraining, EXCESS_DRAIN_TIMEOUT_MS);
+  drainTimer.unref();
+
+  req.on("data", onExcessData);
+  req.once("end", stopDraining);
+  req.once("close", stopDraining);
+  req.once("error", stopDraining);
+  req.resume();
 }
 
 function readJsonBody(
   req: http.IncomingMessage,
+  res: http.ServerResponse,
   maxBytes = MAX_BODY_BYTES
 ): Promise<Record<string, unknown>> {
   const contentLengthHeader = req.headers["content-length"];
   if (typeof contentLengthHeader === "string") {
     const declaredLength = Number.parseInt(contentLengthHeader, 10);
     if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+      drainExcessRequestBody(req, res);
       return Promise.reject(
         new HttpError(413, "Request payload exceeds 2MB limit.")
       );
@@ -189,27 +348,45 @@ function readJsonBody(
     let totalBytes = 0;
     let settled = false;
 
+    const cleanup = (): void => {
+      clearTimeout(timeoutId);
+      req.off("data", onData);
+      req.off("end", onEnd);
+      req.off("error", onError);
+      req.off("aborted", onAborted);
+    };
+
     const fail = (err: Error): void => {
       if (settled) return;
       settled = true;
+      cleanup();
       reject(err);
     };
 
-    req.on("data", (chunk: Buffer | string) => {
+    const timeoutId = setTimeout(() => {
+      req.destroy();
+      fail(new HttpError(408, "Request body read timed out."));
+    }, BODY_READ_TIMEOUT_MS);
+
+    const onData = (chunk: Buffer | string): void => {
       if (settled) return;
       const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
       totalBytes += buf.length;
       if (totalBytes > maxBytes) {
         chunks.length = 0;
-        fail(new HttpError(413, "Request payload exceeds 2MB limit."));
+        settled = true;
+        cleanup();
+        drainExcessRequestBody(req, res);
+        reject(new HttpError(413, "Request payload exceeds 2MB limit."));
         return;
       }
       chunks.push(buf);
-    });
+    };
 
-    req.on("end", () => {
+    const onEnd = (): void => {
       if (settled) return;
       settled = true;
+      cleanup();
       const raw = Buffer.concat(chunks).toString("utf8").trim();
       if (raw.length === 0) {
         reject(new HttpError(400, "Request body must be a valid JSON object."));
@@ -228,15 +405,20 @@ function readJsonBody(
         return;
       }
       resolve(parsed);
-    });
+    };
 
-    req.on("error", (err) => {
+    const onError = (err: Error): void => {
       fail(new HttpError(400, `Failed to read request body: ${err.message}`));
-    });
+    };
 
-    req.on("aborted", () => {
+    const onAborted = (): void => {
       fail(new HttpError(400, "Request was aborted by the client."));
-    });
+    };
+
+    req.on("data", onData);
+    req.on("end", onEnd);
+    req.on("error", onError);
+    req.on("aborted", onAborted);
   });
 }
 
@@ -244,14 +426,15 @@ async function handleApiRoute(
   method: string,
   pathname: string,
   req: http.IncomingMessage,
-  res: http.ServerResponse
+  res: http.ServerResponse,
+  allowedOrigin?: string
 ): Promise<void> {
   if (pathname === "/api/health") {
     if (method !== "GET") {
-      sendJson(res, 405, { error: "Method not allowed. Use GET." });
+      sendJson(res, 405, { error: "Method not allowed. Use GET." }, allowedOrigin);
       return;
     }
-    sendJson(res, 200, { ok: true, service: "dev-cortex-studio" });
+    sendJson(res, 200, { ok: true, service: "dev-cortex-studio" }, allowedOrigin);
     return;
   }
 
@@ -264,38 +447,87 @@ async function handleApiRoute(
   ]);
 
   if (!postRoutes.has(pathname)) {
-    sendJson(res, 404, { error: `Unknown endpoint: ${pathname}` });
+    sendJson(res, 404, { error: `Unknown endpoint: ${pathname}` }, allowedOrigin);
     return;
   }
 
   if (method !== "POST") {
-    sendJson(res, 405, { error: "Method not allowed. Use POST." });
+    sendJson(res, 405, { error: "Method not allowed. Use POST." }, allowedOrigin);
+    return;
+  }
+
+  const rawContentType = req.headers["content-type"];
+  const mediaType =
+    typeof rawContentType === "string"
+      ? rawContentType.split(";")[0].trim().toLowerCase()
+      : "";
+  if (mediaType !== "application/json") {
+    sendJson(
+      res,
+      415,
+      { error: "Unsupported Media Type. Expected Content-Type: application/json." },
+      allowedOrigin
+    );
     return;
   }
 
   let body: Record<string, unknown>;
   try {
-    body = await readJsonBody(req);
+    body = await readJsonBody(req, res);
   } catch (err) {
     if (err instanceof HttpError) {
-      sendJson(res, err.statusCode, { error: err.message }, err.statusCode === 413);
+      sendJson(res, err.statusCode, { error: err.message }, allowedOrigin);
       return;
     }
-    sendJson(res, 400, { error: "Invalid request payload." });
+    sendJson(res, 400, { error: "Invalid request payload." }, allowedOrigin);
     return;
   }
 
   try {
     switch (pathname) {
       case "/api/pr-audit": {
+        const rawDiff = optionalString(body, "diffText");
+        if (rawDiff !== undefined && rawDiff.trim().length === 0) {
+          throw new HttpError(400, "Field 'diffText' must be a non-empty string when provided.");
+        }
+        const diffText = rawDiff && rawDiff.trim().length > 0 ? rawDiff : undefined;
+        const rawTargetDir = optionalString(body, "targetDir");
+        const targetDir = rawTargetDir && rawTargetDir.trim().length > 0 ? rawTargetDir.trim() : undefined;
+        if (!diffText && !targetDir) {
+          throw new HttpError(400, "Provide either 'diffText' or 'targetDir'.");
+        }
+
+        const rawBaseBranch = optionalString(body, "baseBranch");
+        let baseBranch: string | undefined;
+        if (rawBaseBranch !== undefined) {
+          const trimmedBase = rawBaseBranch.trim();
+          if (trimmedBase.length === 0) {
+            throw new HttpError(400, "Field 'baseBranch' must not be empty when provided.");
+          }
+          if (trimmedBase.startsWith("-")) {
+            throw new HttpError(400, "Field 'baseBranch' must not start with '-'.");
+          }
+          baseBranch = trimmedBase;
+        }
+
+        let resolvedDir: string | undefined;
+        if (!diffText && targetDir) {
+          resolvedDir = path.resolve(targetDir);
+          if (!fs.existsSync(resolvedDir) || !fs.statSync(resolvedDir).isDirectory()) {
+            throw new HttpError(400, "Field 'targetDir' must point to an existing directory.");
+          }
+        } else if (targetDir) {
+          resolvedDir = path.resolve(targetDir);
+        }
+
         const input: PrGatekeeperInput = {
-          targetDir: optionalString(body, "targetDir"),
-          diffText: optionalString(body, "diffText"),
+          targetDir: resolvedDir,
+          diffText,
           stagedOnly: optionalBoolean(body, "stagedOnly"),
-          baseBranch: optionalString(body, "baseBranch"),
+          baseBranch,
         };
         const result = auditPrDiff(input);
-        sendJson(res, 200, result);
+        sendJson(res, 200, result, allowedOrigin);
         return;
       }
 
@@ -310,17 +542,17 @@ async function handleApiRoute(
           body,
           "maxStringLengthDefault",
           1,
-          10000
+          65535
         );
         const input: PolyglotForgeInput = {
           inputSource,
-          entityName: optionalString(body, "entityName"),
+          entityName: optionalString(body, "entityName")?.trim() || undefined,
           maxStringLengthDefault,
-          namespace: optionalString(body, "namespace"),
+          namespace: optionalString(body, "namespace")?.trim() || undefined,
           dialect,
         };
         const result = forgePolyglotArtifacts(input);
-        sendJson(res, 200, result);
+        sendJson(res, 200, result, allowedOrigin);
         return;
       }
 
@@ -333,7 +565,7 @@ async function handleApiRoute(
         ] as const);
         const input: SqlSurgeonInput = { query, dialect };
         const result = analyzeSqlQuery(input);
-        sendJson(res, 200, result);
+        sendJson(res, 200, result, allowedOrigin);
         return;
       }
 
@@ -350,46 +582,91 @@ async function handleApiRoute(
           frontendFormat,
         };
         const result = compareContracts(input);
-        sendJson(res, 200, result);
+        sendJson(res, 200, result, allowedOrigin);
         return;
       }
 
       case "/api/autopsy": {
         const stackTrace = requireNonEmptyString(body, "stackTrace");
-        const projectRoot = optionalString(body, "projectRoot");
-        const contextRadius = optionalPositiveInt(body, "contextRadius", 1, 100);
+        const rawProjectRoot = optionalString(body, "projectRoot");
+        let resolvedRoot: string | undefined;
+        if (rawProjectRoot !== undefined && rawProjectRoot.trim().length > 0) {
+          resolvedRoot = path.resolve(rawProjectRoot.trim());
+          if (!fs.existsSync(resolvedRoot) || !fs.statSync(resolvedRoot).isDirectory()) {
+            throw new HttpError(400, "Field 'projectRoot' must point to an existing directory.");
+          }
+          const realRoot = fs.realpathSync(resolvedRoot);
+          if (path.parse(realRoot).root === realRoot) {
+            throw new HttpError(400, "Field 'projectRoot' cannot be a filesystem root directory.");
+          }
+          resolvedRoot = realRoot;
+        }
+        const contextRadius = optionalPositiveInt(body, "contextRadius", 0, 50);
         const input: ErrorAutopsyInput = {
           stackTrace,
-          projectRoot,
+          projectRoot: resolvedRoot,
           contextRadius,
+          allowArbitraryFileReads: false,
         };
         const result = performErrorAutopsy(input);
-        sendJson(res, 200, result);
+        sendJson(res, 200, result, allowedOrigin);
         return;
       }
     }
   } catch (err) {
     if (err instanceof HttpError) {
-      sendJson(res, err.statusCode, { error: err.message });
+      sendJson(res, err.statusCode, { error: err.message }, allowedOrigin);
       return;
     }
-    const message = err instanceof Error ? err.message : String(err);
-    const statusCode = isUserInputError(err) ? 400 : 500;
-    sendJson(res, statusCode, { error: message });
+    if (isUserInputError(err)) {
+      const message = err instanceof Error ? err.message : String(err);
+      sendJson(res, 400, { error: message }, allowedOrigin);
+      return;
+    }
+    const detail = err instanceof Error ? (err.stack ?? err.message) : String(err);
+    process.stderr.write(`[dev-cortex-studio] Internal error on ${pathname}: ${detail}\n`);
+    sendJson(res, 500, { error: "Internal server error." }, allowedOrigin);
   }
 }
 
 async function handleRequest(
   req: http.IncomingMessage,
   res: http.ServerResponse,
-  cachedHtml: string
+  cachedHtml: string,
+  boundHost: string,
+  boundPort: number
 ): Promise<void> {
+  const rawUrl = req.url ?? "/";
+  if (rawUrl.startsWith("//")) {
+    sendJson(res, 400, { error: "Malformed request URL." });
+    return;
+  }
+
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(rawUrl, "http://127.0.0.1");
+  } catch {
+    sendJson(res, 400, { error: "Malformed request URL." });
+    return;
+  }
+
+  if (!validateHostHeader(req.headers.host, boundHost, boundPort)) {
+    sendJson(res, 403, { error: "Forbidden: invalid Host header." });
+    return;
+  }
+
+  const originCheck = resolveAllowedOrigin(req, boundHost, boundPort);
+  if (!originCheck.ok) {
+    sendJson(res, 403, { error: "Forbidden: cross-origin request rejected." });
+    return;
+  }
+  const allowedOrigin = originCheck.allowedOrigin;
+
   const method = (req.method ?? "GET").toUpperCase();
-  const parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
   const pathname = parsedUrl.pathname;
 
   if (method === "OPTIONS") {
-    setCommonHeaders(res);
+    setCommonHeaders(res, allowedOrigin);
     res.statusCode = 204;
     res.end();
     return;
@@ -397,26 +674,25 @@ async function handleRequest(
 
   if (pathname === "/" || pathname === "/index.html") {
     if (method !== "GET" && method !== "HEAD") {
-      sendJson(res, 405, { error: "Method not allowed. Use GET." });
+      sendJson(res, 405, { error: "Method not allowed. Use GET." }, allowedOrigin);
       return;
     }
     if (method === "HEAD") {
-      setCommonHeaders(res);
+      setHtmlHeaders(res, allowedOrigin);
       res.statusCode = 200;
-      res.setHeader("Content-Type", "text/html; charset=utf-8");
       res.end();
       return;
     }
-    sendHtml(res, cachedHtml);
+    sendHtml(res, cachedHtml, allowedOrigin);
     return;
   }
 
   if (pathname.startsWith("/api/")) {
-    await handleApiRoute(method, pathname, req, res);
+    await handleApiRoute(method, pathname, req, res, allowedOrigin);
     return;
   }
 
-  sendJson(res, 404, { error: `Not found: ${pathname}` });
+  sendJson(res, 404, { error: `Not found: ${pathname}` }, allowedOrigin);
 }
 
 function buildStudioHtml(): string {
@@ -545,6 +821,205 @@ function buildStudioHtml(): string {
       background: #334155;
     }
     .hidden-panel { display: none; }
+    .hidden { display: none !important; }
+    /* Self-contained offline layout & utility classes (zero external CDN dependency) */
+    .antialiased { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; }
+    .sticky { position: sticky; }
+    .relative { position: relative; }
+    .absolute { position: absolute; }
+    .top-0 { top: 0; }
+    .inset-0 { inset: 0; }
+    .z-30 { z-index: 30; }
+    .block { display: block; }
+    .inline { display: inline; }
+    .flex { display: flex; }
+    .inline-flex { display: inline-flex; }
+    .grid { display: grid; }
+    .flex-col { flex-direction: column; }
+    .flex-wrap { flex-wrap: wrap; }
+    .items-start { align-items: flex-start; }
+    .items-center { align-items: center; }
+    .items-end { align-items: flex-end; }
+    .justify-center { justify-content: center; }
+    .justify-between { justify-content: space-between; }
+    .shrink-0 { flex-shrink: 0; }
+    .min-w-0 { min-width: 0; }
+    .self-start { align-self: flex-start; }
+    .grid-cols-1 { grid-template-columns: repeat(1, minmax(0, 1fr)); }
+    .gap-1\.5 { gap: 0.375rem; }
+    .gap-2 { gap: 0.5rem; }
+    .gap-2\.5 { gap: 0.625rem; }
+    .gap-3 { gap: 0.75rem; }
+    .gap-4 { gap: 1rem; }
+    .space-y-1\.5 > * + * { margin-top: 0.375rem; }
+    .space-y-2 > * + * { margin-top: 0.5rem; }
+    .space-y-2\.5 > * + * { margin-top: 0.625rem; }
+    .space-y-3 > * + * { margin-top: 0.75rem; }
+    .space-y-4 > * + * { margin-top: 1rem; }
+    .space-y-5 > * + * { margin-top: 1.25rem; }
+    .space-y-6 > * + * { margin-top: 1.5rem; }
+    .m-0 { margin: 0; }
+    .mx-auto { margin-left: auto; margin-right: auto; }
+    .mr-1 { margin-right: 0.25rem; }
+    .mr-2 { margin-right: 0.5rem; }
+    .mb-1 { margin-bottom: 0.25rem; }
+    .mb-1\.5 { margin-bottom: 0.375rem; }
+    .p-\[1px\] { padding: 1px; }
+    .p-2\.5 { padding: 0.625rem; }
+    .p-3 { padding: 0.75rem; }
+    .p-3\.5 { padding: 0.875rem; }
+    .p-4 { padding: 1rem; }
+    .p-5 { padding: 1.25rem; }
+    .p-6 { padding: 1.5rem; }
+    .px-1\.5 { padding-left: 0.375rem; padding-right: 0.375rem; }
+    .px-2 { padding-left: 0.5rem; padding-right: 0.5rem; }
+    .px-2\.5 { padding-left: 0.625rem; padding-right: 0.625rem; }
+    .px-3 { padding-left: 0.75rem; padding-right: 0.75rem; }
+    .px-3\.5 { padding-left: 0.875rem; padding-right: 0.875rem; }
+    .px-4 { padding-left: 1rem; padding-right: 1rem; }
+    .py-0\.5 { padding-top: 0.125rem; padding-bottom: 0.125rem; }
+    .py-1 { padding-top: 0.25rem; padding-bottom: 0.25rem; }
+    .py-1\.5 { padding-top: 0.375rem; padding-bottom: 0.375rem; }
+    .py-2 { padding-top: 0.5rem; padding-bottom: 0.5rem; }
+    .py-2\.5 { padding-top: 0.625rem; padding-bottom: 0.625rem; }
+    .py-3\.5 { padding-top: 0.875rem; padding-bottom: 0.875rem; }
+    .py-6 { padding-top: 1.5rem; padding-bottom: 1.5rem; }
+    .pb-2 { padding-bottom: 0.5rem; }
+    .pb-3 { padding-bottom: 0.75rem; }
+    .w-2 { width: 0.5rem; }
+    .w-10 { width: 2.5rem; }
+    .w-24 { width: 6rem; }
+    .w-full { width: 100%; }
+    .h-2 { height: 0.5rem; }
+    .h-10 { height: 2.5rem; }
+    .h-24 { height: 6rem; }
+    .h-full { height: 100%; }
+    .max-w-xs { max-width: 20rem; }
+    .max-w-7xl { max-width: 80rem; }
+    .max-h-96 { max-height: 24rem; }
+    .rounded { border-radius: 0.25rem; }
+    .rounded-md { border-radius: 0.375rem; }
+    .rounded-lg { border-radius: 0.5rem; }
+    .rounded-xl { border-radius: 0.75rem; }
+    .rounded-2xl { border-radius: 1rem; }
+    .rounded-\[11px\] { border-radius: 11px; }
+    .rounded-full { border-radius: 9999px; }
+    .border { border-width: 1px; border-style: solid; }
+    .border-b { border-bottom-width: 1px; border-bottom-style: solid; }
+    .border-t { border-top-width: 1px; border-top-style: solid; }
+    .border-slate-700 { border-color: #334155; }
+    .border-slate-800 { border-color: #1e293b; }
+    .border-slate-800\/80 { border-color: rgba(30, 41, 59, 0.8); }
+    .border-cyan-500\/30 { border-color: rgba(6, 182, 212, 0.3); }
+    .border-cyan-500\/40 { border-color: rgba(6, 182, 212, 0.4); }
+    .border-emerald-500\/25 { border-color: rgba(16, 185, 129, 0.25); }
+    .border-emerald-500\/30 { border-color: rgba(16, 185, 129, 0.3); }
+    .border-emerald-500\/40 { border-color: rgba(16, 185, 129, 0.4); }
+    .border-amber-500\/25 { border-color: rgba(245, 158, 11, 0.25); }
+    .border-amber-500\/30 { border-color: rgba(245, 158, 11, 0.3); }
+    .border-amber-500\/40 { border-color: rgba(245, 158, 11, 0.4); }
+    .border-amber-500\/50 { border-color: rgba(245, 158, 11, 0.5); }
+    .border-rose-500\/25 { border-color: rgba(244, 63, 94, 0.25); }
+    .border-rose-500\/30 { border-color: rgba(244, 63, 94, 0.3); }
+    .border-rose-500\/40 { border-color: rgba(244, 63, 94, 0.4); }
+    .border-rose-500\/50 { border-color: rgba(244, 63, 94, 0.5); }
+    .bg-\[\#050811\]\/90 { background-color: rgba(5, 8, 17, 0.9); }
+    .bg-\[\#060b16\] { background-color: #060b16; }
+    .bg-\[\#070d1b\] { background-color: #070d1b; }
+    .bg-slate-800 { background-color: #1e293b; }
+    .bg-slate-900 { background-color: #0f172a; }
+    .bg-slate-900\/90 { background-color: rgba(15, 23, 42, 0.9); }
+    .bg-cyan-500\/10 { background-color: rgba(6, 182, 212, 0.1); }
+    .bg-cyan-500\/15 { background-color: rgba(6, 182, 212, 0.15); }
+    .bg-cyan-500\/20 { background-color: rgba(6, 182, 212, 0.2); }
+    .bg-emerald-400 { background-color: #34d399; }
+    .bg-emerald-500\/10 { background-color: rgba(16, 185, 129, 0.1); }
+    .bg-emerald-500\/15 { background-color: rgba(16, 185, 129, 0.15); }
+    .bg-emerald-500\/20 { background-color: rgba(16, 185, 129, 0.2); }
+    .bg-amber-500\/10 { background-color: rgba(245, 158, 11, 0.1); }
+    .bg-amber-500\/15 { background-color: rgba(245, 158, 11, 0.15); }
+    .bg-amber-500\/20 { background-color: rgba(245, 158, 11, 0.2); }
+    .bg-rose-400 { background-color: #fb7185; }
+    .bg-rose-500\/10 { background-color: rgba(244, 63, 94, 0.1); }
+    .bg-rose-500\/15 { background-color: rgba(244, 63, 94, 0.15); }
+    .bg-rose-500\/20 { background-color: rgba(244, 63, 94, 0.2); }
+    .bg-rose-950\/50 { background-color: rgba(76, 5, 25, 0.5); }
+    .bg-gradient-to-br { background-image: linear-gradient(to bottom right, #22d3ee, #2dd4bf, #10b981); }
+    .backdrop-blur-md { backdrop-filter: blur(12px); }
+    .text-left { text-align: left; }
+    .text-center { text-align: center; }
+    .text-\[10px\] { font-size: 0.625rem; line-height: 0.875rem; }
+    .text-\[11px\] { font-size: 0.6875rem; line-height: 1rem; }
+    .text-xs { font-size: 0.75rem; line-height: 1rem; }
+    .text-sm { font-size: 0.875rem; line-height: 1.25rem; }
+    .text-base { font-size: 1rem; line-height: 1.5rem; }
+    .text-lg { font-size: 1.125rem; line-height: 1.75rem; }
+    .text-2xl { font-size: 1.5rem; line-height: 2rem; }
+    .font-semibold { font-weight: 600; }
+    .font-bold { font-weight: 700; }
+    .font-extrabold { font-weight: 800; }
+    .font-black { font-weight: 900; }
+    .uppercase { text-transform: uppercase; }
+    .leading-relaxed { line-height: 1.625; }
+    .tracking-tight { letter-spacing: -0.025em; }
+    .tracking-tighter { letter-spacing: -0.05em; }
+    .tracking-wider { letter-spacing: 0.05em; }
+    .tracking-widest { letter-spacing: 0.1em; }
+    .text-white { color: #ffffff; }
+    .text-slate-100 { color: #f1f5f9; }
+    .text-slate-200 { color: #e2e8f0; }
+    .text-slate-300 { color: #cbd5e1; }
+    .text-slate-400 { color: #94a3b8; }
+    .text-slate-500 { color: #64748b; }
+    .text-cyan-300 { color: #67e8f9; }
+    .text-cyan-400 { color: #22d3ee; }
+    .text-emerald-300 { color: #6ee7b7; }
+    .text-emerald-400 { color: #34d399; }
+    .text-amber-200 { color: #fde68a; }
+    .text-amber-300 { color: #fcd34d; }
+    .text-amber-400 { color: #fbbf24; }
+    .text-rose-200 { color: #fecdd3; }
+    .text-rose-300 { color: #fda4af; }
+    .text-rose-400 { color: #fb7185; }
+    .overflow-hidden { overflow: hidden; }
+    .overflow-x-auto { overflow-x: auto; }
+    .truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .whitespace-nowrap { white-space: nowrap; }
+    .break-words { overflow-wrap: break-word; }
+    .cursor-pointer { cursor: pointer; }
+    .select-none { user-select: none; }
+    .-rotate-90 { transform: rotate(-90deg); }
+    @keyframes pulse { 50% { opacity: 0.5; } }
+    .animate-pulse { animation: pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite; }
+    table { border-collapse: collapse; }
+    button { cursor: pointer; }
+    @media (min-width: 640px) {
+      .sm\:inline { display: inline; }
+      .sm\:flex-row { flex-direction: row; }
+      .sm\:items-center { align-items: center; }
+      .sm\:grid-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .sm\:px-6 { padding-left: 1.5rem; padding-right: 1.5rem; }
+      .sm\:p-5 { padding: 1.25rem; }
+      .sm\:text-sm { font-size: 0.875rem; line-height: 1.25rem; }
+      .sm\:text-xl { font-size: 1.25rem; line-height: 1.75rem; }
+    }
+    @media (min-width: 768px) {
+      .md\:flex-row { flex-direction: row; }
+      .md\:items-center { align-items: center; }
+      .md\:justify-between { justify-content: space-between; }
+      .md\:self-auto { align-self: auto; }
+      .md\:grid-cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .md\:grid-cols-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+      .md\:col-span-2 { grid-column: span 2 / span 2; }
+    }
+    @media (min-width: 1024px) {
+      .lg\:grid-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .lg\:grid-cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .lg\:grid-cols-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    }
+    @media (min-width: 1280px) {
+      .xl\:grid-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
   `;
 
   const clientScript = String.raw`
@@ -1084,7 +1559,18 @@ function buildStudioHtml(): string {
       return;
     }
     var maxLenRaw = el("forge-maxlen").value.trim();
-    var maxLen = maxLenRaw ? Number.parseInt(maxLenRaw, 10) : undefined;
+    var maxLen;
+    if (maxLenRaw) {
+      if (!/^\d+$/.test(maxLenRaw)) {
+        showError("forge", "Default Max String Len must be an integer between 1 and 65535.");
+        return;
+      }
+      maxLen = Number.parseInt(maxLenRaw, 10);
+      if (maxLen < 1 || maxLen > 65535) {
+        showError("forge", "Default Max String Len must be an integer between 1 and 65535.");
+        return;
+      }
+    }
     setLoading("forge", true);
     postJson("/api/forge", {
       inputSource: inputSource,
@@ -1358,7 +1844,18 @@ function buildStudioHtml(): string {
       return;
     }
     var radiusRaw = el("autopsy-radius").value.trim();
-    var radius = radiusRaw ? Number.parseInt(radiusRaw, 10) : undefined;
+    var radius;
+    if (radiusRaw) {
+      if (!/^\d+$/.test(radiusRaw)) {
+        showError("autopsy", "Context Radius must be an integer between 0 and 50.");
+        return;
+      }
+      radius = Number.parseInt(radiusRaw, 10);
+      if (radius < 0 || radius > 50) {
+        showError("autopsy", "Context Radius must be an integer between 0 and 50.");
+        return;
+      }
+    }
     setLoading("autopsy", true);
     postJson("/api/autopsy", {
       stackTrace: stackTrace,
@@ -1431,7 +1928,6 @@ function buildStudioHtml(): string {
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>DEV-CORTEX STUDIO | Cyber-Engineering Workbench</title>
-  <script src="https://cdn.tailwindcss.com"></script>
   <style>${styles}</style>
 </head>
 <body class="antialiased selection:bg-cyan-500/30 selection:text-cyan-100">
@@ -1525,7 +2021,7 @@ function buildStudioHtml(): string {
           </div>
           <div>
             <label for="forge-maxlen" class="block text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-1">Default Max String Len</label>
-            <input id="forge-maxlen" type="number" min="1" max="10000" value="60" class="cyber-input w-full rounded-lg px-3 py-2 text-xs font-mono-code" />
+            <input id="forge-maxlen" type="number" min="1" max="65535" value="60" class="cyber-input w-full rounded-lg px-3 py-2 text-xs font-mono-code" />
           </div>
           <div>
             <label for="forge-namespace" class="block text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-1">C# Namespace</label>
@@ -1652,7 +2148,7 @@ function buildStudioHtml(): string {
           </div>
           <div>
             <label for="autopsy-radius" class="block text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-1">Context Radius (lines)</label>
-            <input id="autopsy-radius" type="number" min="1" max="100" value="7" class="cyber-input w-full rounded-lg px-3 py-2 text-xs font-mono-code" />
+            <input id="autopsy-radius" type="number" min="0" max="50" value="7" class="cyber-input w-full rounded-lg px-3 py-2 text-xs font-mono-code" />
           </div>
         </div>
         <div>
@@ -1689,13 +2185,18 @@ export async function startWebStudio(
   }
 
   const cachedHtml = buildStudioHtml();
+  let boundPort = requestedPort;
 
   const server = http.createServer((req, res) => {
-    void handleRequest(req, res, cachedHtml).catch((err) => {
-      const msg = err instanceof Error ? err.message : String(err);
-      sendJson(res, 500, { error: msg });
+    void handleRequest(req, res, cachedHtml, host, boundPort).catch((err) => {
+      const detail = err instanceof Error ? (err.stack ?? err.message) : String(err);
+      process.stderr.write(`[dev-cortex-studio] Unhandled server error: ${detail}\n`);
+      sendJson(res, 500, { error: "Internal server error." });
     });
   });
+
+  server.headersTimeout = 15_000;
+  server.requestTimeout = 30_000;
 
   await new Promise<void>((resolve, reject) => {
     const onStartupError = (err: Error): void => {
@@ -1704,6 +2205,10 @@ export async function startWebStudio(
     };
     const onListening = (): void => {
       server.removeListener("error", onStartupError);
+      const addr = server.address();
+      if (addr && typeof addr === "object") {
+        boundPort = addr.port;
+      }
       resolve();
     };
     server.once("error", onStartupError);
@@ -1712,8 +2217,7 @@ export async function startWebStudio(
   });
 
   const address = server.address();
-  const boundPort =
-    address && typeof address === "object" ? address.port : requestedPort;
+  boundPort = address && typeof address === "object" ? address.port : boundPort;
   const displayHost =
     host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
   const formattedHost = displayHost.includes(":")

@@ -28,7 +28,7 @@ const PrGatekeeperArgsSchema = z.object({
       "baseBranch must not start with '-'",
     )
     .optional(),
-});
+}).strict();
 
 const PolyglotForgeArgsSchema = z.object({
   inputSource: z
@@ -46,14 +46,14 @@ const PolyglotForgeArgsSchema = z.object({
     .optional(),
   namespace: z.string().optional(),
   dialect: z.enum(["postgres", "sqlserver", "both"]).optional(),
-});
+}).strict();
 
 const SqlSurgeonArgsSchema = z.object({
   query: z
     .string()
     .refine((val) => val.trim().length > 0, "query must be a non-empty SQL string"),
   dialect: z.enum(["postgres", "sqlserver", "auto"]).optional(),
-});
+}).strict();
 
 const ContractGuardArgsSchema = z.object({
   backendSource: z
@@ -70,7 +70,7 @@ const ContractGuardArgsSchema = z.object({
     ),
   backendFormat: z.enum(["auto", "csharp", "typescript", "json"]).optional(),
   frontendFormat: z.enum(["auto", "csharp", "typescript", "json"]).optional(),
-});
+}).strict();
 
 const ErrorAutopsyArgsSchema = z.object({
   stackTrace: z
@@ -86,7 +86,7 @@ const ErrorAutopsyArgsSchema = z.object({
     .min(0, "contextRadius must be at least 0")
     .max(50, "contextRadius must not exceed 50")
     .optional(),
-});
+}).strict();
 
 const TOOLS: Tool[] = [
   {
@@ -125,6 +125,7 @@ const TOOLS: Tool[] = [
         },
       },
       required: [],
+      additionalProperties: false,
     },
   },
   {
@@ -171,6 +172,7 @@ const TOOLS: Tool[] = [
         },
       },
       required: ["inputSource"],
+      additionalProperties: false,
     },
   },
   {
@@ -200,6 +202,7 @@ const TOOLS: Tool[] = [
         },
       },
       required: ["query"],
+      additionalProperties: false,
     },
   },
   {
@@ -240,6 +243,7 @@ const TOOLS: Tool[] = [
         },
       },
       required: ["backendSource", "frontendSource"],
+      additionalProperties: false,
     },
   },
   {
@@ -275,6 +279,7 @@ const TOOLS: Tool[] = [
         },
       },
       required: ["stackTrace"],
+      additionalProperties: false,
     },
   },
 ];
@@ -327,9 +332,9 @@ function formatPrGatekeeperResult(result: PrGatekeeperResult): string {
 
 function formatPolyglotForgeResult(result: PolyglotForgeResult): string {
   const lines: string[] = [
-    `# Polyglot Forge — ${result.entityName}`,
+    `# Polyglot Forge — ${escapeInlineCode(result.entityName)}`,
     "",
-    `**Source Kind:** \`${result.sourceKind}\` | **Table:** \`${result.tableName}\` | **Default Max Length:** ${result.maxStringLengthDefault} | **Fields:** ${result.fields.length} | **Nested Entities:** ${result.nestedEntitiesCount}`,
+    `**Source Kind:** \`${result.sourceKind}\` | **Table:** \`${escapeInlineCode(result.tableName)}\` | **Default Max Length:** ${result.maxStringLengthDefault} | **Fields:** ${result.fields.length} | **Nested Entities:** ${result.nestedEntitiesCount}`,
     "",
     "## Inferred Schema Fields",
     "",
@@ -611,19 +616,31 @@ server.setRequestHandler(CallToolRequestSchema, async (request): Promise<CallToo
       case "cortex_pr_gatekeeper": {
         const args = PrGatekeeperArgsSchema.parse(safeArgs);
         const diffText = optionalTrimmed(args.diffText);
+        if (args.diffText !== undefined && !diffText) {
+          throw new Error("diffText must be a non-empty unified diff string when provided.");
+        }
         const targetDir = optionalTrimmed(args.targetDir);
+        if (args.targetDir !== undefined && !targetDir) {
+          throw new Error("targetDir must be a non-empty directory path when provided.");
+        }
         const baseBranch = optionalTrimmed(args.baseBranch);
+        if (args.baseBranch !== undefined && !baseBranch) {
+          throw new Error("baseBranch must not be empty when provided.");
+        }
 
-        if (!diffText && targetDir) {
-          const resolvedDir = path.resolve(targetDir);
+        let resolvedDir: string | undefined;
+        if (!diffText) {
+          resolvedDir = path.resolve(targetDir ?? process.cwd());
           if (!fs.existsSync(resolvedDir) || !fs.statSync(resolvedDir).isDirectory()) {
             throw new Error(`Target directory does not exist: ${resolvedDir}`);
           }
+        } else if (targetDir) {
+          resolvedDir = path.resolve(targetDir);
         }
 
         const result = auditPrDiff({
-          targetDir: targetDir ? path.resolve(targetDir) : undefined,
-          diffText: args.diffText,
+          targetDir: resolvedDir,
+          diffText: diffText !== undefined ? args.diffText : undefined,
           stagedOnly: args.stagedOnly,
           baseBranch,
         });
@@ -669,10 +686,26 @@ server.setRequestHandler(CallToolRequestSchema, async (request): Promise<CallToo
       case "cortex_error_autopsy": {
         const args = ErrorAutopsyArgsSchema.parse(safeArgs);
         const projectRoot = optionalTrimmed(args.projectRoot);
+        if (args.projectRoot !== undefined && !projectRoot) {
+          throw new Error("projectRoot must be a non-empty directory path when provided.");
+        }
+        let resolvedRoot: string | undefined;
+        if (projectRoot) {
+          const candidateRoot = path.resolve(projectRoot);
+          if (!fs.existsSync(candidateRoot) || !fs.statSync(candidateRoot).isDirectory()) {
+            throw new Error(`Project root directory does not exist: ${candidateRoot}`);
+          }
+          const realRoot = fs.realpathSync(candidateRoot);
+          if (path.parse(realRoot).root === realRoot) {
+            throw new Error("projectRoot cannot be a filesystem root directory.");
+          }
+          resolvedRoot = realRoot;
+        }
         const result = performErrorAutopsy({
           stackTrace: args.stackTrace,
-          projectRoot: projectRoot ? path.resolve(projectRoot) : undefined,
+          projectRoot: resolvedRoot,
           contextRadius: args.contextRadius,
+          allowArbitraryFileReads: false,
         });
 
         return textResult(formatErrorAutopsyResult(result));

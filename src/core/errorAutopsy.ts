@@ -25,6 +25,7 @@ export interface ErrorAutopsyInput {
   stackTrace: string;
   projectRoot?: string;
   contextRadius?: number;
+  allowArbitraryFileReads?: boolean;
 }
 
 export interface ErrorAutopsyResult {
@@ -84,6 +85,43 @@ interface InspectedErrorProperties {
 
 const IGNORED_SEARCH_DIRS = new Set(["node_modules", "bin", "obj", ".git"]);
 const MAX_WALK_FILES = 15000;
+const MAX_CONTEXT_FILE_BYTES = 2 * 1024 * 1024;
+
+function isSensitiveFilePath(targetPath: string): boolean {
+  const base = path.basename(targetPath).toLowerCase();
+  if (!base) return false;
+  if (
+    base === ".env" ||
+    base.startsWith(".env.") ||
+    base === ".npmrc" ||
+    base === ".pypirc" ||
+    base === ".netrc" ||
+    base === ".htpasswd" ||
+    base === "secrets.json" ||
+    base === "credentials.json" ||
+    base.startsWith("secrets.") && base.endsWith(".json") ||
+    base.startsWith("appsettings.") && base.endsWith(".json") ||
+    base.startsWith("service-account") && base.endsWith(".json") ||
+    base === "id_rsa" ||
+    base.startsWith("id_rsa.") ||
+    base === "id_ed25519" ||
+    base.startsWith("id_ed25519.") ||
+    base.startsWith("id_dsa") ||
+    base.startsWith("id_ecdsa")
+  ) {
+    return true;
+  }
+  const ext = path.extname(base);
+  return (
+    ext === ".pem" ||
+    ext === ".key" ||
+    ext === ".pfx" ||
+    ext === ".p12" ||
+    ext === ".jks" ||
+    ext === ".kdbx" ||
+    ext === ".ppk"
+  );
+}
 
 const SQL_ERROR_CATALOG: readonly SqlErrorCatalogEntry[] = [
   // SQL Server error codes
@@ -407,23 +445,17 @@ function tryParseDotnetFrame(rawLine: string): StackFrame | null {
     return null;
   }
 
-  // Match `:line <N>` (and common localized variants) at the end of a .NET frame
-  const withLocationMatch = trimmed.match(
-    /^at\s+(.+)\s+in\s+(.+?):(?:line|linha|ligne|zeile)\s+(\d+)\s*$/i,
-  );
-  if (withLocationMatch) {
-    const body = trimmed.slice(3); // after "at "
-    const lineSuffixMatch = body.match(/:(?:line|linha|ligne|zeile)\s+(\d+)\s*$/i);
-    if (lineSuffixMatch && lineSuffixMatch.index !== undefined) {
-      const lineNum = Number.parseInt(lineSuffixMatch[1], 10);
-      const beforeLine = body.slice(0, lineSuffixMatch.index);
-
-      // Prefer splitting at `) in ` to prevent `(in OrderDto dto)` from splitting prematurely,
-      // while also supporting `C:\Projects in Progress\...` by matching path roots if needed.
-      const splitIndex = findDotnetInSeparatorIndex(beforeLine);
-      if (splitIndex !== -1) {
-        const method = beforeLine.slice(0, splitIndex).trim();
-        const rawPath = beforeLine.slice(splitIndex + 4).trim();
+  // Match `:line <N>` (and common localized variants) at the end of a .NET frame in O(N) without ReDoS
+  const body = trimmed.slice(3); // after "at "
+  const lineSuffixMatch = body.match(/:(?:line|linha|ligne|zeile)\s+(\d+)\s*$/i);
+  if (lineSuffixMatch && lineSuffixMatch.index !== undefined) {
+    const lineNum = Number.parseInt(lineSuffixMatch[1], 10);
+    const beforeLine = body.slice(0, lineSuffixMatch.index);
+    const splitIndex = findDotnetInSeparatorIndex(beforeLine);
+    if (splitIndex !== -1) {
+      const method = beforeLine.slice(0, splitIndex).trim();
+      const rawPath = beforeLine.slice(splitIndex + 4).trim();
+      if (method && rawPath) {
         const normalized = normalizeFrameFilePath(rawPath);
         return {
           raw: rawLine,
@@ -435,34 +467,42 @@ function tryParseDotnetFrame(rawLine: string): StackFrame | null {
         };
       }
     }
-
-    // Fallback using regex capture groups
-    const method = withLocationMatch[1].trim();
-    const rawPath = withLocationMatch[2].trim();
-    const lineNum = Number.parseInt(withLocationMatch[3], 10);
-    const normalized = normalizeFrameFilePath(rawPath);
-    return {
-      raw: rawLine,
-      runtime: "dotnet",
-      method,
-      filePath: normalized.path,
-      line: Number.isFinite(lineNum) ? lineNum : undefined,
-      existsLocally: false,
-    };
   }
 
   // Frameless .NET line: e.g. `at System.ThrowHelper.ThrowNullReferenceException()`
   // or `at Microsoft.Data.SqlClient.SqlCommand.ExecuteReader(CommandBehavior behavior)`
-  // Must NOT end with Node `:line:col)` or `:line:col`.
+  // Must NOT end with Node `:line:col)` / `:line:col` or a Node file path `(path/to/file.ts)`.
   const hasNodeLineCol = /:\d+(?::\d+)?\)?$/.test(trimmed);
   if (hasNodeLineCol) {
     return null;
   }
 
   const afterAt = trimmed.slice(3).trim();
+  let insideParen: string | null = null;
+  const closeParenIdx = afterAt.lastIndexOf(")");
+  if (closeParenIdx !== -1) {
+    const trailing = afterAt.slice(closeParenIdx + 1).trim();
+    if (trailing === "" || (trailing.startsWith("[") && trailing.endsWith("]"))) {
+      const openParenIdx = afterAt.lastIndexOf("(", closeParenIdx);
+      if (openParenIdx !== -1) {
+        insideParen = afterAt.slice(openParenIdx + 1, closeParenIdx);
+      }
+    }
+  }
+  if (insideParen !== null) {
+    const trimmedInside = insideParen.trim();
+    const looksLikeFilePathInParen =
+      trimmedInside.includes("/") ||
+      trimmedInside.includes("\\") ||
+      /\.(?:[cm]?[jt]sx?|mjs|cjs)$/i.test(trimmedInside);
+    if (looksLikeFilePathInParen) {
+      return null;
+    }
+  }
+
   // .NET frameless methods contain `(...)` parameter signature (not `(<anonymous>)` / `(index 0)` / `(native)`)
   const looksLikeDotnetSignature =
-    /\([^)]*\)(?:\s*\[[^\]]+\])?$/.test(afterAt) &&
+    insideParen !== null &&
     !/\((?:<anonymous>|native|index\s+\d+)\)$/i.test(afterAt) &&
     !afterAt.startsWith("async ");
 
@@ -548,40 +588,71 @@ function tryParseNodeFrame(rawLine: string): StackFrame | null {
     return null;
   }
 
-  // Case 1: `at [async] methodName (location)`
-  const parenMatch = afterAt.match(/^(.+?)\s+\((.+)\)$/);
-  if (parenMatch) {
-    const methodPart = parenMatch[1].trim();
-    const innerLocation = parenMatch[2].trim();
-
-    if (
-      innerLocation === "<anonymous>" ||
-      innerLocation === "native" ||
-      /^index\s+\d+$/i.test(innerLocation)
-    ) {
-      return {
-        raw: rawLine,
-        runtime: "node",
-        method:
-          innerLocation === "<anonymous>" || innerLocation === "native"
-            ? methodPart
-            : `${methodPart} (${innerLocation})`,
-        existsLocally: false,
-      };
+  // Case 1: `at [async] methodName (location)` — linear backward scan to prevent ReDoS on pathological `a (`
+  if (afterAt.endsWith(")")) {
+    let parenDepth = 0;
+    let openIdx = -1;
+    for (let i = afterAt.length - 1; i >= 0; i -= 1) {
+      if (afterAt[i] === ")") parenDepth += 1;
+      else if (afterAt[i] === "(") {
+        parenDepth -= 1;
+        if (parenDepth === 0) {
+          openIdx = i;
+          break;
+        }
+      }
     }
+    if (openIdx > 0 && /\s/.test(afterAt[openIdx - 1]!)) {
+      const methodPart = afterAt.slice(0, openIdx).trim();
+      const innerLocation = afterAt.slice(openIdx + 1, -1).trim();
 
-    const loc = splitFileLineColumn(innerLocation);
-    if (loc) {
-      const normalized = normalizeFrameFilePath(loc.filePath);
-      return {
-        raw: rawLine,
-        runtime: "node",
-        method: methodPart,
-        filePath: normalized.path,
-        line: loc.line,
-        column: loc.column,
-        existsLocally: false,
-      };
+      if (
+        innerLocation === "<anonymous>" ||
+        innerLocation === "native" ||
+        /^index\s+\d+$/i.test(innerLocation)
+      ) {
+        return {
+          raw: rawLine,
+          runtime: "node",
+          method:
+            innerLocation === "<anonymous>" || innerLocation === "native"
+              ? methodPart
+              : `${methodPart} (${innerLocation})`,
+          existsLocally: false,
+        };
+      }
+
+      const loc = splitFileLineColumn(innerLocation);
+      if (loc) {
+        const normalized = normalizeFrameFilePath(loc.filePath);
+        return {
+          raw: rawLine,
+          runtime: "node",
+          method: methodPart,
+          filePath: normalized.path,
+          line: loc.line,
+          column: loc.column,
+          existsLocally: false,
+        };
+      }
+
+      if (
+        innerLocation.startsWith("/") ||
+        innerLocation.startsWith("./") ||
+        innerLocation.startsWith("../") ||
+        innerLocation.startsWith("file://") ||
+        /^[A-Za-z]:[\\/]/.test(innerLocation) ||
+        /\.(?:[cm]?[jt]sx?|mjs|cjs)$/i.test(innerLocation)
+      ) {
+        const normalized = normalizeFrameFilePath(innerLocation);
+        return {
+          raw: rawLine,
+          runtime: "node",
+          method: methodPart,
+          filePath: normalized.path,
+          existsLocally: false,
+        };
+      }
     }
   }
 
@@ -742,18 +813,19 @@ function parseExceptionHeaderLine(
     };
   }
 
-  // Node / JS / TS error pattern: `TypeError: ...`, `Error: ...`, `RequestError: ...`, `error: ...`
+  // Node / JS / TS error pattern: `TypeError: ...`, `TypeError [ERR_INVALID_ARG_TYPE]: ...`, `Error: ...`, `error: ...`
   const nodeErrorMatch = cleaned.match(
-    /^([A-Za-z_][A-Za-z0-9_]*(?:Error|Exception)|error)\s*:\s*(.+)$/i,
+    /^([A-Za-z_][A-Za-z0-9_]*(?:Error|Exception)|error)(?:\s+\[([A-Z0-9_]+)\])?\s*:\s*(.+)$/i,
   );
   if (nodeErrorMatch) {
     const errName = nodeErrorMatch[1];
-    const msg = nodeErrorMatch[2].trim();
+    const errCode = nodeErrorMatch[2];
+    const msg = nodeErrorMatch[3].trim();
     const isPgLowercase = errName === "error" && /constraint|relation|column|deadlock|too long|null value/i.test(msg);
     return {
-      exceptionType: isPgLowercase ? "DatabaseError" : errName,
+      exceptionType: isPgLowercase ? "DatabaseError" : errCode ? `${errName} [${errCode}]` : errName,
       errorMessage: msg,
-      runtimeHint: isPgLowercase ? "node" : "node",
+      runtimeHint: "node",
       isInner,
     };
   }
@@ -791,12 +863,17 @@ function detectSqlMetadata(
     }
   }
 
-  // 3. Check explicit PostgreSQL SQLSTATE codes in raw trace
+  // 3. Check explicit PostgreSQL SQLSTATE codes in raw trace (anchored to SQL/Postgres context, never bare line/port numbers)
   const pgExplicitMatches = [
     ...fullText.matchAll(/\b(?:SqlState|SQLSTATE)\s*[:=\[]\s*['"]?([0-9A-Z]{5})['"\]]?/gi),
     ...fullText.matchAll(/\bPostgresException[^:\n]*:\s*([0-9A-Z]{5})\s*:/gi),
     ...fullText.matchAll(/\bERROR:\s*([0-9A-Z]{5})\s*:/gi),
-    ...fullText.matchAll(/\b(23505|23503|23502|22001|42P01|42703|40P01)\b/g),
+    ...fullText.matchAll(
+      /\b(?:SQLSTATE|PostgresException|PostgresError|PostgreSQL|errcode|error\s*code|sql\s*code)\s*[:=\[\s(]+['"]?(23505|23503|23502|22001|42P01|42703|40P01)['"\])]?/gi,
+    ),
+    ...fullText.matchAll(
+      /\b(23505|23503|23502|22001|42P01|42703|40P01)\b(?=\s*[:\-]\s*(?:duplicate|unique|foreign|null|value too long|relation|column|deadlock))/gi,
+    ),
   ];
   for (const m of pgExplicitMatches) {
     if (m[1]) {
@@ -954,11 +1031,13 @@ function collectProjectFiles(projectRoot: string): string[] {
           stack.push(realChild);
         }
       } else if (entry.isFile()) {
-        results.push(fullPath);
+        if (!isSensitiveFilePath(fullPath)) {
+          results.push(fullPath);
+        }
       } else if (entry.isSymbolicLink()) {
         try {
           const stat = fs.statSync(fullPath);
-          if (stat.isFile() && isInsideDirectory(rootReal, fullPath)) {
+          if (stat.isFile() && isInsideDirectory(rootReal, fullPath) && !isSensitiveFilePath(fullPath)) {
             results.push(fullPath);
           }
         } catch {
@@ -1004,12 +1083,19 @@ function scoreTailSegmentMatch(
 /**
  * Resolves stack frame file paths against disk and `input.projectRoot`.
  */
-function correlateFramesLocally(frames: StackFrame[], projectRoot?: string): void {
-  const validProjectRoot =
+function correlateFramesLocally(
+  frames: StackFrame[],
+  projectRoot?: string,
+  allowArbitraryFileReads = true,
+): void {
+  const candidateRoot =
     projectRoot && fs.existsSync(projectRoot) && fs.statSync(projectRoot).isDirectory()
       ? path.resolve(projectRoot)
       : undefined;
-  const rootReal = validProjectRoot ? safeRealpath(validProjectRoot) : undefined;
+  const candidateReal = candidateRoot ? safeRealpath(candidateRoot) : undefined;
+  const isFsRoot = candidateReal ? path.parse(candidateReal).root === candidateReal : false;
+  const validProjectRoot = candidateRoot && !isFsRoot ? candidateRoot : undefined;
+  const rootReal = candidateReal && !isFsRoot ? candidateReal : undefined;
   let cachedProjectFiles: string[] | null = null;
 
   const getProjectFiles = (): string[] => {
@@ -1031,7 +1117,10 @@ function correlateFramesLocally(frames: StackFrame[], projectRoot?: string): voi
       rawPath === "native" ||
       rawPath.startsWith("node:") ||
       rawPath.startsWith("http://") ||
-      rawPath.startsWith("https://")
+      rawPath.startsWith("https://") ||
+      rawPath.startsWith("\\\\") ||
+      rawPath.startsWith("//") ||
+      isSensitiveFilePath(rawPath)
     ) {
       frame.existsLocally = false;
       continue;
@@ -1052,25 +1141,29 @@ function correlateFramesLocally(frames: StackFrame[], projectRoot?: string): voi
       !hasIgnoredDirectorySegment
     ) {
       const candidate = path.resolve(validProjectRoot, rawPath);
-      if (isInsideDirectory(rootReal, candidate) && isRegularFile(candidate)) {
+      if (isInsideDirectory(rootReal, candidate) && isRegularFile(candidate) && !isSensitiveFilePath(candidate)) {
         frame.resolvedPath = candidate;
         frame.existsLocally = true;
         continue;
       }
     }
 
-    // 2. Check if frame filePath exists directly on disk (when it is not a traversal/ignored dependency path)
+    // 2. Check if frame filePath exists directly on disk (confined to projectRoot when set, or gated by allowArbitraryFileReads)
     if (!hasParentTraversal && !hasIgnoredDirectorySegment) {
       if (path.isAbsolute(rawPath)) {
         const directCandidate = path.resolve(rawPath);
-        if (isRegularFile(directCandidate)) {
+        const permitted =
+          validProjectRoot && rootReal
+            ? isInsideDirectory(rootReal, directCandidate)
+            : allowArbitraryFileReads && !projectRoot;
+        if (permitted && isRegularFile(directCandidate) && !isSensitiveFilePath(directCandidate)) {
           frame.resolvedPath = directCandidate;
           frame.existsLocally = true;
           continue;
         }
-      } else if (!validProjectRoot) {
+      } else if (!validProjectRoot && !projectRoot && allowArbitraryFileReads) {
         const cwdCandidate = path.resolve(rawPath);
-        if (isRegularFile(cwdCandidate)) {
+        if (isRegularFile(cwdCandidate) && !isSensitiveFilePath(cwdCandidate)) {
           frame.resolvedPath = cwdCandidate;
           frame.existsLocally = true;
           continue;
@@ -1094,7 +1187,7 @@ function correlateFramesLocally(frames: StackFrame[], projectRoot?: string): voi
           continue;
         }
         const probe = path.join(validProjectRoot, ...tail);
-        if (isInsideDirectory(rootReal, probe) && isRegularFile(probe)) {
+        if (isInsideDirectory(rootReal, probe) && isRegularFile(probe) && !isSensitiveFilePath(probe)) {
           directTailHit = probe;
           break;
         }
@@ -1155,12 +1248,16 @@ function buildCodeContextWindow(
   crashLine: number,
   contextRadius: number,
 ): CodeContextWindow | undefined {
-  if (!Number.isInteger(crashLine) || crashLine < 1 || !isRegularFile(resolvedPath)) {
+  if (!Number.isInteger(crashLine) || crashLine < 1 || isSensitiveFilePath(resolvedPath)) {
     return undefined;
   }
 
   let content: string;
   try {
+    const stat = fs.statSync(resolvedPath);
+    if (!stat.isFile() || stat.size > MAX_CONTEXT_FILE_BYTES) {
+      return undefined;
+    }
     content = fs.readFileSync(resolvedPath, "utf8");
   } catch {
     return undefined;
@@ -1174,7 +1271,7 @@ function buildCodeContextWindow(
     return undefined;
   }
 
-  const radius = Math.max(0, Math.floor(contextRadius));
+  const radius = Number.isFinite(contextRadius) ? Math.min(50, Math.max(0, Math.floor(contextRadius))) : 7;
   const startLine = Math.max(1, crashLine - radius);
   const endLine = Math.min(allLines.length, crashLine + radius);
 
@@ -1422,21 +1519,29 @@ function deriveTargetSymbol(primaryFrame: StackFrame | undefined): {
     return { className: "Operation", methodName: "Execute" };
   }
 
-  // Strip parameter list and async prefix
-  let methodExpr = primaryFrame.method
-    .replace(/^async\s+/, "")
-    .replace(/\([^)]*\).*$/, "")
-    .replace(/\[[^\]]*\]/g, "")
-    .trim();
+  // Strip parameter list and async prefix without regex backtracking
+  let methodExpr = primaryFrame.method.replace(/^async\s+/, "");
+  const parenIdx = methodExpr.indexOf("(");
+  if (parenIdx !== -1) {
+    const closeAfter = methodExpr.indexOf(")", parenIdx + 1);
+    if (closeAfter !== -1) {
+      methodExpr = methodExpr.slice(0, parenIdx);
+    }
+  }
+  methodExpr = methodExpr.replace(/\[[^\]]*\]/g, "").trim();
 
   // Handle C# async state machine `Namespace.Service.<UpsertAsync>d__4.MoveNext`
-  const stateMachineMatch = methodExpr.match(/^(?:.+\.)?([A-Za-z_]\w*)\.<([A-Za-z_]\w*)>d__\d+\.MoveNext$/);
+  const stateMachineMatch = methodExpr.includes(">d__")
+    ? methodExpr.match(/^(?:.+\.)?([A-Za-z_]\w*)\.<([A-Za-z_]\w*)>d__\d+\.MoveNext$/)
+    : null;
   if (stateMachineMatch) {
     return { className: stateMachineMatch[1], methodName: stateMachineMatch[2] };
   }
 
   // Handle C# lambda `Namespace.Service+<>c.<Run>b__0_1`
-  const lambdaMatch = methodExpr.match(/^(?:.+\.)?([A-Za-z_]\w*)\+[^.]*\.<([A-Za-z_]\w*)>b__/);
+  const lambdaMatch = methodExpr.includes(">b__")
+    ? methodExpr.match(/^(?:.+\.)?([A-Za-z_]\w*)\+[^.]*\.<([A-Za-z_]\w*)>b__/)
+    : null;
   if (lambdaMatch) {
     return { className: lambdaMatch[1], methodName: lambdaMatch[2] };
   }
@@ -1482,15 +1587,33 @@ function pickPrimaryTargetExpression(
   suspiciousExpressions: string[],
   errorMessage: string,
 ): string {
-  const chainExpr = suspiciousExpressions.find((e) => !e.startsWith("await ") && e.includes("."));
-  if (chainExpr) {
-    return chainExpr.replace(/\(.*$/, "");
+  const normalizeCandidate = (expr: string): string => {
+    const trimmed = expr.trim();
+    const eqIdx = trimmed.indexOf("=");
+    if (eqIdx !== -1 && !trimmed.includes("=>")) {
+      return trimmed.slice(eqIdx + 1).trim();
+    }
+    return trimmed;
+  };
+
+  for (const raw of suspiciousExpressions) {
+    if (raw.startsWith("await ")) continue;
+    const candidate = normalizeCandidate(raw).replace(/\(.*$/, "").trim();
+    if (candidate && !candidate.startsWith("@") && !candidate.includes("=") && candidate.includes(".")) {
+      return candidate;
+    }
   }
   const readingMatch = errorMessage.match(/reading\s+'([^']+)'/i);
   if (readingMatch?.[1]) {
     return `target.${readingMatch[1]}`;
   }
-  return suspiciousExpressions[0] ?? "input";
+  for (const raw of suspiciousExpressions) {
+    const candidate = normalizeCandidate(raw);
+    if (candidate && !candidate.startsWith("@") && !candidate.includes("=")) {
+      return candidate;
+    }
+  }
+  return "input";
 }
 
 /**
@@ -1582,6 +1705,8 @@ function buildDefensiveFix(params: {
   primaryFrame: StackFrame | undefined;
   codeContext: CodeContextWindow | undefined;
   suspiciousExpressions: string[];
+  hasNodeRuntime?: boolean;
+  hasDotnetRuntime?: boolean;
 }): string {
   const {
     runtime,
@@ -1590,11 +1715,14 @@ function buildDefensiveFix(params: {
     primaryFrame,
     codeContext,
     suspiciousExpressions,
+    hasNodeRuntime,
+    hasDotnetRuntime,
   } = params;
 
   const isNodeSide =
     primaryFrame?.runtime === "node" ||
-    (runtime === "node" && primaryFrame?.runtime !== "dotnet");
+    (runtime === "node" && primaryFrame?.runtime !== "dotnet") ||
+    (runtime === "mixed" && Boolean(hasNodeRuntime) && !hasDotnetRuntime && primaryFrame?.runtime !== "dotnet");
   const isPostgres = sqlMeta?.engine === "postgres";
 
   const crashCode = codeContext?.lines.find((l) => l.isCrashLine)?.code.trim() ?? "";
@@ -1908,8 +2036,10 @@ function buildUnitTestSuggestion(params: {
   sqlMeta: ParsedSqlMetadata | undefined;
   primaryFrame: StackFrame | undefined;
   suspiciousExpressions: string[];
+  hasNodeRuntime?: boolean;
+  hasDotnetRuntime?: boolean;
 }): { framework: "xUnit" | "Vitest"; code: string } {
-  const { runtime, primaryException, sqlMeta, primaryFrame, suspiciousExpressions } = params;
+  const { runtime, primaryException, sqlMeta, primaryFrame, suspiciousExpressions, hasNodeRuntime, hasDotnetRuntime } = params;
 
   // Prompt rule: `xUnit` for .NET/SQL Server or `Vitest` for Node/TS
   let framework: "xUnit" | "Vitest";
@@ -1918,7 +2048,9 @@ function buildUnitTestSuggestion(params: {
   } else if (runtime === "dotnet") {
     framework = "xUnit";
   } else if (runtime === "mixed") {
-    framework = primaryFrame?.runtime === "node" ? "Vitest" : "xUnit";
+    if (primaryFrame?.runtime === "node") framework = "Vitest";
+    else if (primaryFrame?.runtime === "dotnet") framework = "xUnit";
+    else framework = hasNodeRuntime && !hasDotnetRuntime ? "Vitest" : "xUnit";
   } else {
     // Pure SQL
     framework = "xUnit";
@@ -2127,11 +2259,15 @@ function parseStackTrace(rawStackTrace: string): {
       return;
     }
 
-    // Handle .NET inline or prefixed inner exception markers `--->`
+    // Handle .NET inline or prefixed inner exception markers `--->` (including `AggregateException` `(Inner Exception #0) ... <---`)
     if (trimmed.includes("--->")) {
       const segments = trimmed.split(/\s*--->\s*/);
       for (let i = 0; i < segments.length; i += 1) {
-        const seg = segments[i].trim();
+        let seg = segments[i].trim();
+        seg = seg
+          .replace(/^\(Inner Exception #\d+\)\s*/i, "")
+          .replace(/\s*<---\s*$/, "")
+          .trim();
         if (!seg) continue;
         const header = parseExceptionHeaderLine(seg, i > 0 || exceptionChain.length > 0);
         if (header) {
@@ -2305,17 +2441,37 @@ function determineOverallRuntime(
  */
 export function performErrorAutopsy(input: ErrorAutopsyInput): ErrorAutopsyResult {
   const stackTrace = input.stackTrace ?? "";
+  let validatedProjectRoot = input.projectRoot;
+  if (validatedProjectRoot && validatedProjectRoot.trim().length > 0) {
+    const resolvedRoot = path.resolve(validatedProjectRoot.trim());
+    if (fs.existsSync(resolvedRoot) && fs.statSync(resolvedRoot).isDirectory()) {
+      const realRoot = safeRealpath(resolvedRoot);
+      if (path.parse(realRoot).root === realRoot) {
+        throw new Error("projectRoot cannot be a filesystem root directory.");
+      }
+      validatedProjectRoot = realRoot;
+    }
+  }
+
   const { exceptionChain, frames, inspectedProps } = parseStackTrace(stackTrace);
   const sqlMeta = detectSqlMetadata(stackTrace, inspectedProps);
 
-  // Correlate stack frames to local disk or projectRoot
-  correlateFramesLocally(frames, input.projectRoot);
+  // Correlate stack frames to local disk or projectRoot (confine to false whenever projectRoot is specified)
+  const effectiveAllowArbitrary =
+    input.allowArbitraryFileReads ?? (validatedProjectRoot ? false : true);
+  correlateFramesLocally(frames, validatedProjectRoot, effectiveAllowArbitrary);
 
-  // Pick first frame that exists locally, or fallback to top frame
-  const primaryFrame = frames.find((f) => f.existsLocally) ?? frames[0];
+  // Pick first frame that exists locally, or prefer application frame (node/dotnet) over SQL context frame
+  const primaryFrame =
+    frames.find((f) => f.existsLocally) ??
+    frames.find((f) => f.runtime === "node" || f.runtime === "dotnet") ??
+    frames[0];
 
   // Build code context window if primaryFrame resolves to a real local file and valid line
-  const contextRadius = input.contextRadius ?? 7;
+  const contextRadius =
+    typeof input.contextRadius === "number" && Number.isFinite(input.contextRadius)
+      ? Math.min(50, Math.max(0, Math.floor(input.contextRadius)))
+      : 7;
   const codeContext =
     primaryFrame?.existsLocally &&
     primaryFrame.resolvedPath &&
@@ -2358,6 +2514,13 @@ export function performErrorAutopsy(input: ErrorAutopsyInput): ErrorAutopsyResul
   }
 
   const runtime = determineOverallRuntime(frames, exceptionChain, sqlMeta);
+  const hasNodeRuntime =
+    frames.some((f) => f.runtime === "node") ||
+    exceptionChain.some((e) => e.runtimeHint === "node");
+  const hasDotnetRuntime =
+    frames.some((f) => f.runtime === "dotnet") ||
+    exceptionChain.some((e) => e.runtimeHint === "dotnet");
+
   const suspiciousExpressions = extractSuspiciousExpressions(
     codeContext,
     primaryException.errorMessage,
@@ -2381,6 +2544,8 @@ export function performErrorAutopsy(input: ErrorAutopsyInput): ErrorAutopsyResul
     primaryFrame,
     codeContext,
     suspiciousExpressions,
+    hasNodeRuntime,
+    hasDotnetRuntime,
   });
 
   const unitTestSuggestion = buildUnitTestSuggestion({
@@ -2389,6 +2554,8 @@ export function performErrorAutopsy(input: ErrorAutopsyInput): ErrorAutopsyResul
     sqlMeta,
     primaryFrame,
     suspiciousExpressions,
+    hasNodeRuntime,
+    hasDotnetRuntime,
   });
 
   return {
